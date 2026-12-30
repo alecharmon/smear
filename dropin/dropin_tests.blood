@@ -557,6 +557,43 @@ test "Matroska can copy two streams from one MP4 or from separate downloads" {
     }
 }
 
+test "Matroska can copy only a video track from a video-only MP4" {
+    for text in ["-i v.mp4 -c copy out.mkv", "-i v.mov -map 0:v -c:v copy out.mkv", "-i v.mp4 -map 0 -c copy out.mkv"] {
+        let c = Command.read(line(text))?
+        assert webm_selection(mut c, true, .VideoOnly)? == [Stream { input: 0, number: 0 }]
+        assert c.leftover() is .None
+    }
+    for text in ["-i v.mp4 -map 0:a -c copy out.mkv", "-i v.mp4 -c:v libx264 out.mkv", "-i v.mp4 -ss 1 -c copy out.mkv", "-i v.mp4 -map 0:v -map 0:v -c copy out.mkv", "-i v.mp4 -i a.m4a -c copy out.mkv"] {
+        let c = Command.read(line(text))?
+        let r = try webm_selection(mut c, true, .VideoOnly)
+        assert r is .Err(_)
+    }
+}
+
+test "video-only Matroska writer keeps packet bytes and creates no audio track" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("pictures", Vec.filled<u8>(20, 7))?
+        let fd = std.sys.Fs.open("pictures", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let video = WebTrack {
+            codec: "V_VP9", bytes: 20, end: 80, step: 40_000_000,
+            blocks: [WebBlock { pos: 0, time: 0, size: 10, key: true }, WebBlock { pos: 10, time: 40, size: 10, key: true }],
+        }
+        let page = Page { name: "pictures", format: "mov", lines: [Line {
+            kind: .Video, across: 1, down: 1, main: true,
+            seen: .Some(Looks { width: 320, height: 180, across: 1, down: 1 }),
+        }] }
+        let told = Told { format: "matroska" }
+        webm_write("out.mkv", fd, fd, video, WebTrack { codec: "" }, [page], [Stream { input: 0, number: 0 }], mut told)?
+        let out = std.sys.Fs.open("out.mkv", .Read)?
+        defer std.sys.Fs.close_quiet(move out)
+        let m = mkv.File.read(out, .All)?
+        assert m.tracks.len() == 1 && m.tracks[0].packets.len() == 2
+        assert m.tracks[0].packets[0].begin() == 0 && m.tracks[0].packets[1].begin() == 40
+        assert told.video == 20 && told.audio == 0 && told.until == .Some(80_000)
+    }
+}
+
 test "a WebM merge must not discard a requested conversion, cut or mapping" {
     for text in [
         "-i a -c copy out.webm",

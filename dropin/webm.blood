@@ -1,5 +1,6 @@
-/// Copy one video and one audio track to WebM or Matroska. Both tracks
-/// must start at zero after accounting for decoder delay and reordering.
+/// Copy one video and one audio track to WebM or Matroska, or one video
+/// track from a flat MP4/MOV to Matroska. Tracks start at zero after
+/// accounting for decoder delay and reordering.
 namespace dropin
 
 /// A place in an input and its time on the WebM clock, before CodecDelay.
@@ -282,25 +283,34 @@ priv fn web_source(fd: std.os.Fd, path: str, video: bool, matroska: bool) -> (Pa
 }
 
 /// yt-dlp supplies +faststart even outside MOV/MP4, where it has no effect.
-fn webm_selection(mut c: Command, matroska: bool = false) -> Vec<Stream> fails { Hand } {
-    let no = hand("this merge needs one video and one audio track, both copied")
+@derive(Copy, Eq)
+enum WebmStreams { VideoAndAudio, VideoOnly }
+
+fn webm_selection(mut c: Command, matroska: bool = false, streams_mode: WebmStreams = .VideoAndAudio) -> Vec<Stream> fails { Hand } {
+    let video_only = streams_mode == .VideoOnly
+    let no = hand(if video_only { "this Matroska copy needs one video track copied" } else { "this merge needs one video and one audio track, both copied" })
     let together = matroska && c.inputs.len() == 1
-    if (!together && c.inputs.len() != 2) || c.outputs.len() != 1 { fail no }
-    for kind in ["v", "a"] { if c.outputs[0].take_for("c", kind) != .Some("copy") { fail no } }
+    if (!together && c.inputs.len() != 2) || c.outputs.len() != 1 || (video_only && !together) { fail no }
+    if c.outputs[0].take_for("c", "v") != .Some("copy") { fail no }
+    if !video_only && c.outputs[0].take_for("c", "a") != .Some("copy") { fail no }
     if c.outputs[0].take("movflags", "") is .Some(f) {
         if f != "+faststart" && f != "faststart" { fail hand("-movflags $f") }
     }
-    let streams: Vec<Vec<Kind>> = if together { [[Kind.Video, Kind.Audio]] } else { [[Kind.Video], [Kind.Audio]] }
+    let streams: Vec<Vec<Kind>> = if video_only { [[Kind.Video]] } else if together { [[Kind.Video, Kind.Audio]] } else { [[Kind.Video], [Kind.Audio]] }
     let picks = choose(mut c.outputs[0], streams)?
     let audio = if together { Stream { input: 0, number: 1 } } else { Stream { input: 1, number: 0 } }
-    if picks != [Stream { input: 0, number: 0 }, audio] { fail no }
+    let expected: Vec<Stream> = if video_only { [Stream { input: 0, number: 0 }] } else { [Stream { input: 0, number: 0 }, audio] }
+    if picks != expected { fail no }
     if c.leftover() is .Some(x) { fail hand("$x is not used by this merger") }
     move picks
 }
 
 pub fn webm_job(mut c: Command, place: str, p: Pulse, format: str) -> Told needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Hand } {
     let matroska = format == "matroska"
-    let picks = webm_selection(mut c, matroska)?
+    if c.outputs.len() != 1 || (c.inputs.len() != 2 && !(matroska && c.inputs.len() == 1)) {
+        fail hand("this merge needs one video and one audio track, both copied")
+    }
+    let picks: Vec<Stream> = []
     let (v, _) = open_plain(c.inputs[0].name)?
     defer std.sys.Fs.close_quiet(move v)
     let pages: Vec<Page> = []
@@ -308,17 +318,20 @@ pub fn webm_job(mut c: Command, place: str, p: Pulse, format: str) -> Told needs
     try {
         if c.inputs.len() == 1 {
             let path = c.inputs[0].name
-            if container_of(path)? != .Movie { fail hand("this Matroska copy needs a two-track MP4") }
+            if container_of(path)? != .Movie { fail hand("this Matroska copy needs a flat MP4 or MOV") }
             let m = mp4.Movie.read(v)?
-            if m.tracks.len() != 2 || m.fragmented { fail hand("this Matroska copy needs one video and one audio track in a flat MP4") }
-            check_movie(m, [0, 1], true)?
+            let video_only = m.tracks.len() == 1 && m.tracks[0].handler == mp4.VIDEO
+            if (!video_only && m.tracks.len() != 2) || m.fragmented { fail hand("this Matroska copy needs one video and at most one audio track in a flat MP4") }
+            picks = webm_selection(mut c, matroska, if video_only { .VideoOnly } else { .VideoAndAudio })?
+            check_movie(m, if video_only { [0] } else { [0, 1] }, true)?
             let (page, pictures) = web_movie(m, path, true)?
-            let (sound, _) = web_aac(m, 1)?
-            let legacy = older_avformat()
+            let sound = if video_only { WebTrack { codec: "" } } else { web_aac(m, 1)?.0 }
+            let legacy = !video_only && older_avformat()
             if legacy { legacy_matroska(mut pictures, mut sound)? }
             pages.push(move page)
             webm_write(place, v, v, pictures, sound, pages, picks, mut told, legacy)?
         } else {
+            picks = webm_selection(mut c, matroska)?
             let (a, _) = open_plain(c.inputs[1].name)?
             defer std.sys.Fs.close_quiet(move a)
             let (picture_page, pictures) = web_source(v, c.inputs[0].name, true, matroska)?
@@ -440,14 +453,16 @@ priv fn webm_write(place: str, v: std.os.Fd, a: std.os.Fd, video: WebTrack, audi
     told.audio = audio.bytes
     told.until = .Some(std.num.max(video.end, audio.end) * 1000)
     let picture_line = pages[0].lines[0]
-    let sound_line = pages[picks[1].input].lines[picks[1].number]
     let tracks = std.bytes.Bytes.new()
     mkv.put_data(mut tracks, 0xAE, webm_entry(video, picture_line, 1)?)
-    mkv.put_data(mut tracks, 0xAE, webm_entry(audio, sound_line, 2)?)
     let tags = std.bytes.Bytes.new()
     webm_tags(mut tags, tags_for(pages[0].tags, told.format), 0, 0)?
     webm_tags(mut tags, picture_line.tags, 1, video.end, legacy)?
-    webm_tags(mut tags, sound_line.tags, 2, audio.end, legacy)?
+    if picks.len() == 2 {
+        let sound_line = pages[picks[1].input].lines[picks[1].number]
+        mkv.put_data(mut tracks, 0xAE, webm_entry(audio, sound_line, 2)?)
+        webm_tags(mut tags, sound_line.tags, 2, audio.end, legacy)?
+    }
     let m = mkv.WebmMarks {}
     let bytes = mkv.webm_head(tracks, "smear", true, mut m, told.format == "matroska")
     mkv.put_data(mut bytes, 0x1254C367, tags)
