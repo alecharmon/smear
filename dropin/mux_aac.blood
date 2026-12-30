@@ -1,0 +1,49 @@
+/// Copy a single picture track and encode a separate local audio-only MP3 or WAV to AAC.
+/// Reuse the existing checked sound encoder and MP4 multi-input packet-copy route.
+namespace dropin
+
+pub fn mux_aac_job(mut c: Command, w: Wish, place: str, mut p: Pulse) -> Told needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, mp4.Blocks, net.Web } fails { Hand } {
+    if c.inputs.len() != 2 { fail hand("one film and one sound are needed") }
+    for source in c.inputs { if !is_plain(source.name) || !source.given.is_empty() { fail hand("the input has options not used for AAC mux here") } }
+    let video = c.inputs[0].name.clone()
+    let sound = c.inputs[1].name.clone()
+    let (m, input) = open_movie(video)?
+    if m.tracks.len() != 1 || kind_of(m.tracks[0]) != .Video || m.tracks[0].format != mp4.tag("avc1") || m.fragmented || m.has_moofs { fail hand("the picture input must be a single H.264 MP4 track") }
+    check_movie(m, [0u64], true)?
+    if start_of(m)? != 0.0 { fail hand("the picture does not begin at zero") }
+    let s = look_at_sound(sound, true)?
+    if s.coding != .Mp3 && s.coding != .Wav { fail hand("only separate MP3 or WAV audio is encoded here") }
+    if s.kinds.len() != 1 || s.kinds[0] != .Audio || s.tags.cover || s.tags.odd != "" || s.odd_places || s.jumps || s.channels == 0 || s.channels > 2 || (s.rate != 44100 && s.rate != 48000) { fail hand("the separate audio is not of a kind encoded here") }
+    if c.outputs[0].take_for("c", "v") != .Some("copy") || c.outputs[0].take_for("c", "a") != .Some("aac") { fail hand("the picture is copied and sound encoded to AAC here") }
+    let picks = choose(mut c.outputs[0], [[Kind.Video], [Kind.Audio]])?
+    if picks != [Stream { input: 0, number: 0 }, Stream { input: 1, number: 0 }] { fail hand("one video stream followed by one audio stream is needed") }
+    if c.outputs[0].take("movflags", "") is .Some(f) {
+        if f != "faststart" && f != "+faststart" { fail hand("-movflags $f") }
+        p.closing = "[mp4 @ 0x0] Starting second pass: moving the moov atom to the beginning of the file\n"
+    }
+    if c.outputs[0].has("b") && !c.outputs[0].gives("b", "a") { fail hand("the bit rate must name the sound stream") }
+    let bits = c.outputs[0].take_for("b", "a")
+    if c.leftover() is .Some(x) { fail hand("$x is not used for AAC mux here") }
+    let bitrate = if bits is .Some(b) { rate_of(b)? } else { if s.channels == 1 { 69000u64 } else { 128000u64 } }
+    let g = Goal { coding: .Aac,rate: s.rate,channels: s.channels,bitrate }
+    let change = Change {}
+    ask(w, "copy")?
+    judge(w, s, change, g)?
+    s.check()?
+    let quiet = Manner { info: false, errors: false, warnings: false, banner: false, stats: false }
+    let intermediate = "$place.sound.m4a"
+    defer std.sys.Fs.remove(intermediate) ?? ()
+    let _ = make_sound(s, change, g, intermediate)?
+    let copy = Command.read(["-i", video.clone(), "-i", intermediate.clone(), "-map", "0:v:0", "-map", "1:a:0", c.outputs[0].name.clone()])?
+    let told = copy_movies(mut copy, "mp4", place, Pulse.new(quiet, p.begun), false, true)?
+    if p.m.info {
+        let pages: Vec<Page> = [page_of_movie(video, m, input.size)?, page_of_sound(s, sound, false)?]
+        let (output, _) = copied_page(pages, [picks[0]], "mp4", c.outputs[0].name, .None, [])
+        let from = pages[1].lines[0]
+        let a = sound_page(from, pages[1].tags, s, g, false, "mp4", c.outputs[0].name)
+        output.lines.push(a.lines[0].clone())
+        let map: Vec<str> = ["#0:0 -> #0:0 (copy)", turned_line(1, 0, from.codec, "aac", 1)]
+        Speech { inputs: pages, output, map }.say(p.m)
+    }
+    told
+}

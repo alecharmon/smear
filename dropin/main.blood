@@ -307,6 +307,24 @@ pub fn work(mut c: Command, s: Setting, format: str, place: str, mut what: str, 
         what = "copied"
         return webm_job(mut c, place, pulse, format)?
     }
+    // A video-only concat may ask for -c:v copy rather than -c copy.
+    // Take it only when every listed file really has one video and no other track.
+    if (format == "mp4" || format == "mov") && c.inputs.len() == 1 && c.inputs[0].asks("f") == "concat" && c.outputs[0].copies("v") && (c.outputs[0].has("an") || !c.outputs[0].copies("a")) {
+        let _ = c.outputs[0].take_for("c", "v")
+        let sound = c.outputs[0].take_for("c", "a")
+        if sound is .Some(v) && v != "copy" { fail hand("an audio encoder was asked for joining") }
+        if c.outputs[0].take("movflags", "") is .Some(f) {
+            if f != "faststart" && f != "+faststart" { fail hand("-movflags $f") }
+            pulse.closing = "[$format @ 0x0] Starting second pass: moving the moov atom to the beginning of the file\n"
+        }
+        ask(w, "copy")?
+        what = "joined video-only"
+        return concat_job(mut c, format, place, pulse, true)?
+    }
+    if format == "mp4" && c.inputs.len() == 2 && c.outputs[0].copies("v") && c.outputs[0].gives("c", "a") && !c.outputs[0].copies("a") {
+        what = "video copied with AAC sound"
+        return mux_aac_job(mut c, w, place, mut pulse)?
+    }
     if format == "mp4" || format == "mov" || format == "ipod" {
         if c.outputs[0].copies("v") && c.outputs[0].copies("a") {
             let _ = c.outputs[0].take_for("c", "v")

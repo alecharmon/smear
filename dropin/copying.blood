@@ -372,8 +372,8 @@ priv fn key_of(m: mp4.Movie, s: Span) -> Option<f64> fails { Hand } {
     .None
 }
 
-/// Turns the packets of a lane into a track of the new file. Edits count in milliseconds, as those of ffmpeg do.
-priv fn take_of(move l: Lane, track: u64, from: u64, end: u64, zero: i64) -> (mp4.Take, u64, i64) fails { Hand } {
+/// Turns the packets of a lane into a track of the new file. Edits normally count in milliseconds. An explicit common scale preserves exact sample times.
+priv fn take_of(move l: Lane, track: u64, from: u64, end: u64, zero: i64, edit_scale: u64 = 1000) -> (mp4.Take, u64, i64) fails { Hand } {
     let packets: Vec<mp4.Packet> = l.packets.slice(from, end)
     let (low, high) = (std.i64.MAX, std.i64.MIN)
     let size: u64 = 0
@@ -390,12 +390,12 @@ priv fn take_of(move l: Lane, track: u64, from: u64, end: u64, zero: i64) -> (mp
     let edits: Vec<mp4.Edit> = []
     let shown = std.num.max(first, 0)
     try {
-        let pause = mp4.scale(shown.to_u64() * 1000 / l.scale, 1, 1)?
+        let pause = if edit_scale == 1000 { mp4.scale(shown.to_u64() * 1000 / l.scale, 1, 1)? } else { mp4.scale(shown.to_u64(), edit_scale, l.scale)? }
         if pause > 0 { edits.push(mp4.Edit { length: pause, start: -1, rate: 0x10000 }) }
         // Where the shown part begins, counted from the decode time of the first packet.
         let start = shown + zero - l.shift - packets[0].dts
         let bump: i64 = if start < 0 { - start } else { 0 }
-        let length = std.num.max(mp4.scale((last - shown).to_u64(), 1000, l.scale)?, 1)
+        let length = std.num.max(mp4.scale((last - shown).to_u64(), edit_scale, l.scale)?, 1)
         edits.push(mp4.Edit { length, start: start + bump, rate: 0x10000 })
         // The time that is told at the end is that of decoding the last packet.
         let at = packets[packets.len() - 1].dts + l.shift - zero
@@ -423,7 +423,7 @@ priv fn merge(mut a: mp4.Movie, b: mp4.Movie) {
 
 /// Copies streams out of several MP4 and MOV files that play at the same time, such as a film and its new sound. Files with subtitles may be among them, and one Matroska file alone:
 /// with `texts` all subtitles become tracks of `mov_text`.
-pub fn copy_movies(mut c: Command, format: str, place: str, p: Pulse, texts: bool) -> Told needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, mp4.Blocks, net.Web } fails { Hand } {
+pub fn copy_movies(mut c: Command, format: str, place: str, p: Pulse, texts: bool, precise: bool = false) -> Told needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, mp4.Blocks, net.Web } fails { Hand } {
     let (movies, inputs): (Vec<mp4.Movie>, Vec<mp4.Input>) = ([], [])
     if c.inputs.len() > 8 { fail hand("there are more than 8 inputs") }
     let scripts: Vec<Option<Titles>> = []
@@ -460,7 +460,19 @@ pub fn copy_movies(mut c: Command, format: str, place: str, p: Pulse, texts: boo
     let fragments = false
     for m in movies { if m.has_moofs || m.fragmented { fragments = true } }
     if fragments && texts { fail hand("subtitles beside a file in fragments") }
-    let timescale = if fragments { merge_scale(movies, picks, format)? } else { 1000 }
+    let timescale = if fragments { merge_scale(movies, picks, format)? } else if precise {
+        // Newly encoded audio has a sample-exact length. Do not round its edit to
+        // milliseconds when copying the resulting AAC track into a larger film.
+        let scale: u64 = 1
+        for x in picks {
+            let rate = movies[x.input].tracks[x.number].timescale
+            if rate == 0 { fail hand("a track has no time scale") }
+            let small = scale / mp4.gcd(scale, rate)
+            if small > std.u32.MAX_U64 / rate { fail hand("the tracks have no common precise time scale") }
+            scale = small * rate
+        }
+        scale
+    } else { 1000 }
     check_format([mp4.tag_text(movies[x.input].tracks[x.number].format) for x in picks if scripts[x.input] is .None], format)?
     let told = Told { format: format.clone() }
     // Where the tracks of each file begin in the list of all.
@@ -505,7 +517,7 @@ pub fn copy_movies(mut c: Command, format: str, place: str, p: Pulse, texts: boo
         } else {
             let l = lane_of(movies[i], Stream { input: 0, number: pick.number })?
             let (from, end, zero) = cut_lane(l, Span {}, .None)?
-            take_of(move l, first[i] + pick.number, from, end, zero)?
+            take_of(move l, first[i] + pick.number, from, end, zero, timescale)?
         }
         t.origins = [mp4.Origin { input: i, until: t.packets.len() }]
         copied.push(.Some(move t))

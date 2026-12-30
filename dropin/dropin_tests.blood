@@ -666,3 +666,9 @@ test "legacy Matroska moves video by one rounded AAC delay, not two" {
         assert audio.blocks[0].time == 0 && audio.delay == 0 && audio.padding == 0
     }
 }
+
+
+test "safe concat list paths use only portable non-dot components" {
+    for good in ["a.mp4", "chapter-01/part_1.mov"] { assert safe_list_name(good) }
+    for bad in ["", "/a.mp4", "./a.mp4", "dir/../a.mp4", "dir/.hidden/a.mp4", "dir/a b.mp4", "dir//a.mp4", "dir/"] { assert !safe_list_name(bad) }
+}
