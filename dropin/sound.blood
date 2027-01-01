@@ -190,12 +190,34 @@ fn sound_track(path: str, kinds: Vec<Kind>, mut out: Part) -> u64 fails { Hand }
     k
 }
 
+/// The track of a movie that is read when the command has no map. A map is followed exactly; without one, an AAC track
+/// is preferred so that `-map 0:a:N` can still choose another track later. Ambiguous files are refused after the choice.
+priv fn sound_track_movie(path: str, m: mp4.Movie, kinds: Vec<Kind>, mut out: Part) -> u64 fails { Hand } {
+    if out.has("map") { return sound_track(path, kinds, mut out)? }
+    let first: Option<u64> = .None
+    let aac: Option<u64> = .None
+    for i in 0..kinds.len() {
+        if kinds[i] != .Audio { continue }
+        if first is .None { first = .Some(i) }
+        if aac is .None && i < m.tracks.len() && m.tracks[i].codec == "aac" { aac = .Some(i) }
+    }
+    let chosen = if aac is .Some(_) { aac } else { first }
+    let .Some(k) = chosen else { fail hand("$path has no sound") }
+    k
+}
+
+/// The source of one chosen track of a movie, for a track picked after reading the movie.
+priv fn movie_track_source(path: str, k: u64) -> Source needs { std.sys.Fs } fails { Hand } {
+    let out = Part { name: "", given: [Given { name: "map", streams: "", value: "0:$k", written: "-map", used: false }] }
+    read_sound(path, false, mut out)?
+}
+
 priv fn look_at_movie(path: str, whole: bool, mut out: Part) -> Source needs { std.sys.Fs } fails { Hand } {
     let (m, _) = open_movie(path)?
     let tags = tags_of_movie(m)
     let kinds = [kind_of(t) for t in m.tracks]
     if tags.cover { kinds.push(.Video) }
-    let k = sound_track(path, kinds, mut out)?
+    let k = sound_track_movie(path, m, kinds, mut out)?
     check_movie(m, [k], whole)?
     if m.tracks[k].codec != "aac" { fail hand("the sound of $path is ${m.tracks[k].codec}") }
     if start_of(m)? != 0.0 { fail hand("$path does not begin at zero") }
@@ -343,7 +365,7 @@ priv fn decode(s: Source, depth: u64, exact: bool, whole_end: bool, to: str) -> 
     if s.packets is .Some(p) && p.song is .Some(song) {
         return decode_packets(s.path, song, exact || depth == 32, to)?
     }
-    let form = if exact || depth > 24 { "f32" } else { kind_name_of(depth) }
+    let form = if exact || depth > 24 || (s.coding == .Aac && depth > 16) { "f32" } else { kind_name_of(depth) }
     provide { std.sys.Stdio.Capture, std.sys.Env.Empty } {
         match s.coding {
             .Mp3 => {
@@ -714,6 +736,12 @@ pub fn sound_job(mut c: Command, w: Wish, format: str, place: str, mut what: str
         if picks.len() != 1 { fail hand("the output would get more than one stream") }
         if mapped && s.kinds[picks[0].number] != .Audio { fail hand("the output would get the picture") }
     }
+    // A FLAC job from a movie with -map: choose the mapped track before reading its fields.
+    let s = if format == "flac" && !mapped_file && s.coding == .Aac && c.outputs[0].has("map") {
+        let (m, _) = open_movie(s.path)?
+        let k = sound_track_movie(s.path.clone(), m, s.kinds.clone(), mut c.outputs[0])?
+        if k == s.track { s } else { movie_track_source(s.path.clone(), k)? }
+    } else { s };
     // The coding.
     let (coding, usual, bare): (Coding, str, bool) = match format {
         "wav" => (.Wav, "pcm_s16le", false),
@@ -739,8 +767,10 @@ pub fn sound_job(mut c: Command, w: Wish, format: str, place: str, mut what: str
         }
         if bare && asked != usual { fail hand("the codec $asked is not written into $format here") }
     } else if asked != usual { fail hand("the codec $asked is not written into $format here") }
-    if coding == .Flac { depth = if s.depth == 16 { 16 } else { 24 } }
+    // AAC decodes to floating point, which becomes 24 bits for FLAC after the 24-bit WAV check below.
+    if coding == .Flac { depth = if s.depth == 16 || s.coding == .Aac { 16 } else { 24 } }
     let g = Goal { coding, plain: format == "mp4", bare, depth, rate: s.rate, channels: s.channels }
+    if coding == .Flac && s.coding == .Aac { g.depth = 24 }
     let given_rate = c.outputs[0].has("ar")
     if c.outputs[0].take("ar", "") is .Some(v) { g.rate = whole_of(v, "the sample rate")? }
     if c.outputs[0].take("ac", "") is .Some(v) { g.channels = whole_of(v, "the number of channels")? }

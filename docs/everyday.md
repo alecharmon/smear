@@ -120,9 +120,17 @@ with both B-frames and uneven frame times. To generate test clips, run
 
 ```sh
 smear -i song.wav song.flac
+smear -i film.mp4 -vn sound.flac
+smear -i song.m4a song.flac
+smear -i meeting.mp4 -map 0:a:1 second.flac
 smear -i song.wav -c:a aac -b:a 128k song.m4a
 smear -i song.wav -c:a libmp3lame -b:a 192k song.mp3
 ```
+
+AAC-LC tracks in MP4 and M4A are decoded and encoded to 24-bit FLAC
+directly. Use `-vn` to leave the picture of a movie out, or `-map 0:a:N` to
+choose one of several sound tracks. Unsupported AAC settings still go to
+FFmpeg.
 
 Add `SMEAR_SAY=1` to see [how smear chooses a backend](dropin.md).
 Keep FFmpeg installed for commands the native implementation cannot handle.

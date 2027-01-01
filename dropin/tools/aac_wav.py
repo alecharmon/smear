@@ -120,7 +120,7 @@ def check(binary, root):
     handoff(video, '-map', '0:v')
     handoff(two, '-map', '0:a:1', '-an')
     handoff(two, '-map', '0:a:1', '-map', '0:a:1')
-    handoff(two, '-map', '0:a:1', target='out.flac')
+    handoff(two, '-map', '0:a:1', '-c:a', 'pcm_s24le')
     handoff(six)
     handoff(six, '-ac', '3')
     handoff(six, '-ac', '2', '-c:a', 'pcm_f32le')
