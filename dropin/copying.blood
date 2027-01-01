@@ -33,6 +33,10 @@ struct Lane {
     more: bool
     /// Whether pictures are shown in another order than they are decoded.
     mixed: bool
+    /// How much earlier than the requested time a seek of this container looks for its key picture, in millionths of a second.
+    pub seek_shift: u64 = 0
+    /// Matroska starts sound at the first packet after the key picture's clock rather than the last one before it.
+    pub after_key: bool = false
 }
 
 /// The part of the input that is wanted, in millionths of a second.
@@ -332,9 +336,15 @@ priv fn cut_lane(l: Lane, s: Span, key: Option<f64>) -> (u64, u64, i64) fails { 
     let n = l.packets.len()
     if s.seek is .Some(at) {
         if key is .Some(edge) {
-            for i in 0..n { if (l.packets[i].pts + l.shift + l.rest).to_f64() / l.scale.to_f64() <= edge + 1e-9 { from = i } }
+            if l.after_key {
+                for i in 0..n {
+                    if (l.packets[i].pts + l.shift + l.rest).to_f64() / l.scale.to_f64() >= edge - 1e-9 { from = i; break }
+                }
+            } else {
+                for i in 0..n { if (l.packets[i].pts + l.shift + l.rest).to_f64() / l.scale.to_f64() <= edge + 1e-9 { from = i } }
+            }
         } else {
-            let want = ticks(at.to_i64(), l.scale)?
+            let want = ticks(std.num.max(at.to_i64() - l.seek_shift.to_i64(), 0), l.scale)?
             for i in 0..n { if l.packets[i].key && l.packets[i].dts - l.clock + 2 * l.rest <= want { from = i } }
         }
     } else if s.skip is .Some(at) {

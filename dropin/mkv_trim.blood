@@ -1,0 +1,222 @@
+/// Cutting Matroska recordings while copying their streams.
+namespace dropin
+
+/// FFmpeg seeks Matroska this much earlier than the requested time when pictures are reordered, as with B-frames.
+/// The value is `3 * AV_TIME_BASE / 23` from its demultiplexer (fftools/ffmpeg_demux.c).
+priv const MKV_SEEK_BACK: u64 = 130_434
+
+fn scaled_time(x: u64, to: u64, from: u64) -> i64 fails { Hand } {
+    mp4.time(mp4.scale(x, to, from) catch { _ => fail hand("the times of the input are very large") }) catch {
+        _ => fail hand("the times of the input are very large")
+    }
+}
+
+fn media_kind(handler: u32) -> Kind {
+    if handler == mp4.VIDEO { .Video } else if handler == mp4.AUDIO { .Audio } else if mp4.is_subtitle(handler) { .Text } else { .Other }
+}
+
+/// A lane as [[lane_of]] builds it from an MP4 file, from a track that [[mkv.convert]] made.
+fn lane_of_take(m: mp4.Movie, take: mp4.Take, seek_shift: u64) -> Lane fails { Hand } {
+    if take.packets.is_empty() { fail hand("a track of the input is empty") }
+    if take.track >= m.tracks.len() { fail hand("a track of the input is not known") }
+    let tr = m.tracks[take.track]
+    let kind = media_kind(tr.handler)
+    if kind == .Other || kind == .Text { fail hand("a track of the input is not picture or sound") }
+    let scale = if take.rate > 0 { take.rate } else { tr.timescale }
+    if scale == 0 { fail hand("a track of the input has no time scale") }
+    let first_dts = take.packets[0].dts
+    let packets: Vec<mp4.Packet> = Vec.with_capacity(take.packets.len())
+    let mixed = false
+    for k in 0..take.packets.len() {
+        let p = take.packets[k]
+        let q = p
+        q.dts -= first_dts
+        q.pts -= first_dts
+        if kind == .Video && q.pts != q.dts { mixed = true }
+        if k + 1 < take.packets.len() {
+            let next = take.packets[k + 1]
+            let d = next.dts - p.dts
+            if d > 0 { q.duration = d.to_u64() }
+        } else if q.duration == 0 && k > 0 {
+            q.duration = packets[k - 1].duration
+        }
+        packets.push(q)
+    }
+    let far = mp4.TIME_LIMIT * 4
+    let from = -far
+    let to = far
+    let shift = 0i64
+    if !take.edits.is_empty() {
+        let pause: u64 = 0
+        let mains: u64 = 0
+        let main = mp4.Edit { length: 0, start: 0, rate: 0x10000 }
+        for e in take.edits {
+            if e.start < 0 {
+                if mains != 0 { fail hand("a track of the input is put together from several parts") }
+                pause += e.length
+            } else {
+                if mains != 0 { fail hand("a track of the input is put together from several parts") }
+                main = e
+                mains += 1
+            }
+        }
+        if mains == 0 { fail hand("a track of the input shows nothing") }
+        let movie_scale = std.num.max(m.timescale, 1)
+        let begin = scaled_time(pause, scale, movie_scale)?
+        let elapsed = pause.saturating_add(main.length)
+        let after = scaled_time(elapsed, scale, movie_scale)?
+        from = main.start
+        to = main.start + after - begin
+        shift = begin - main.start
+    }
+    let first = std.i64.MAX
+    let clock: Option<i64> = .None
+    let more = false
+    let lead = 0i64
+    for p in packets {
+        first = std.num.min(first, p.pts)
+        if clock is .None && p.pts >= from { clock = .Some(p.dts) }
+        if p.pts >= to { more = true }
+        if p.dts - p.pts > lead { lead = p.dts - p.pts }
+    }
+    if packets.is_empty() { fail hand("a track of the input is empty") }
+    let rest = if kind == .Audio && !take.edits.is_empty() { (clock ?? from) - from } else { 0 }
+    let pause_presentation = if take.edits.is_empty() { 0 } else { from + shift }
+    let begin = std.num.max(first, from) + shift
+    let clock_lane = (clock ?? packets[0].dts) - pause_presentation
+    Lane {
+        stream: Stream { input: 0, number: take.track },
+        kind,
+        packets: move packets,
+        numbers: 0,
+        shift,
+        lead,
+        scale,
+        begin,
+        clock: clock_lane,
+        rest,
+        more,
+        mixed,
+        seek_shift,
+        after_key: kind == .Audio,
+    }
+}
+
+/// Changes the takes of a converted Matroska file into the part that `span` asks for, on the clock of FFmpeg.
+pub fn trim_matroska_new(mut new: mkv.New, span: Span) fails { Hand } {
+    if new.takes.is_empty() { fail hand("a Matroska file without tracks") }
+    for t in new.takes {
+        if t.front.len > 0 { fail hand("a track of the input has bytes packed in a rare way") }
+        if t.track >= new.movie.tracks.len() { fail hand("a track of the input is not known") }
+    }
+    let seek_shift = if matroska_reordered(new) { MKV_SEEK_BACK } else { 0 }
+    let key = matroska_key(new, span, seek_shift)?
+    if span.seek is .Some(_) && key is .None { fail hand("a seek into sound alone is left to ffmpeg") }
+    let kept: Vec<mp4.Take> = []
+    for i in 0..new.takes.len() {
+        let track = new.takes[i].track
+        let l = lane_of_take(new.movie, new.takes[i], seek_shift)?
+        let video = l.kind == .Video
+        let (from, end, zero) = if video { cut_lane(l, span, .None)? } else { cut_lane(l, span, key)? }
+        let (take, _, _) = take_of(l, track, from, end, zero)?
+        kept.push(move take)
+    }
+    new.takes = move kept
+    new.timescale = 1000
+    new.movie.timescale = 1000
+}
+
+/// Whether the pictures of a converted Matroska file need reordering, which makes FFmpeg seek earlier.
+fn matroska_reordered(new: mkv.New) -> bool {
+    for t in new.takes {
+        if t.track >= new.movie.tracks.len() { continue }
+        if media_kind(new.movie.tracks[t.track].handler) == .Video && !t.packets.is_empty() && t.packets[0].dts < 0 { return true }
+    }
+    false
+}
+
+/// The clock of the first key picture that an input seek chooses, in seconds.
+fn matroska_key(new: mkv.New, span: Span, seek_shift: u64) -> Option<f64> fails { Hand } {
+    let .Some(_) = span.seek else { return .None }
+    for i in 0..new.takes.len() {
+        if media_kind(new.movie.tracks[new.takes[i].track].handler) != .Video { continue }
+        let l = lane_of_take(new.movie, new.takes[i], seek_shift)?
+        let (from, _, _) = cut_lane(l, Span { seek: span.seek }, .None)?
+        return .Some((l.packets[from].dts + l.shift - l.lead).to_f64() / l.scale.to_f64())
+    }
+    .None
+}
+
+/// The packets that the requested span keeps from every take of a converted Matroska file.
+fn matroska_bounds(new: mkv.New, span: Span, seek_shift: u64, key: Option<f64>) -> (Vec<u64>, Vec<u64>) fails { Hand } {
+    let froms: Vec<u64> = []
+    let ends: Vec<u64> = []
+    for i in 0..new.takes.len() {
+        let l = lane_of_take(new.movie, new.takes[i], seek_shift)?
+        let video = l.kind == .Video
+        let (from, end, _) = if video { cut_lane(l, span, .None)? } else { cut_lane(l, span, key)? }
+        froms.push(from)
+        ends.push(end)
+    }
+    (move froms, move ends)
+}
+
+/// Copies a whole Matroska or WebM file, or a part of it, into a new Matroska file.
+pub fn matroska_copy_job(mut c: Command, place: str, p: Pulse) -> Told needs { std.sys.Fs, std.sys.Stdio } fails { Hand } {
+    let path = c.inputs[0].name.clone()
+    let span = Span.take(mut c.inputs[0], mut c.outputs[0])?
+    if span.seek is .Some(_) && span.skip is .Some(_) { fail hand("-ss is given for the input and for the output") }
+    for g in c.inputs[0].given { if !g.used { fail hand("${g.written} is not used for a Matroska copy here") } }
+    for kind in ["v", "a"] { if c.outputs[0].take_for("c", kind) != .Some("copy") { fail hand("this Matroska copy needs picture and sound to be copied") } }
+    if c.outputs[0].take("movflags", "") is .Some(f) { if f != "+faststart" && f != "faststart" { fail hand("-movflags $f") } }
+    let (fd, input) = open_plain(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        let f = mkv.File.read(fd, .Storable)?
+        if f.incomplete || f.damaged > 0 || f.another { fail hand("the input is damaged or cut off") }
+        if f.chapters || !f.attachments.is_empty() { fail hand("the input has chapters or attached files") }
+        let tags = tags_of_matroska(fd, input.size, f.title)?
+        if tags.odd != "" { fail hand("the input has ${tags.odd}") }
+        if !tags.list.is_empty() || tags.cover || f.title != "" { fail hand("the input has metadata") }
+        let explicit = c.outputs[0].has("map") || c.outputs[0].has("vn") || c.outputs[0].has("an") || c.outputs[0].has("sn") || c.outputs[0].has("dn")
+        let kinds: Vec<Kind> = [if t.kind == 1 { Kind.Video } else if t.kind == 2 { Kind.Audio } else if t.kind == 17 { Kind.Text } else { Kind.Other } for t in f.tracks]
+        let picks = choose_with(mut c.outputs[0], [kinds.clone()], false)?
+        if picks.len() != f.tracks.len() && !explicit { fail hand("not every stream of the input is wanted") }
+        for x in picks {
+            if kinds[x.number] != .Video && kinds[x.number] != .Audio { fail hand("a Matroska copy keeps pictures and sound only") }
+            if f.tracks[x.number].packets.is_empty() { fail hand("a track of the input is empty") }
+        }
+        if c.leftover() is .Some(x) { fail hand("$x is not used by a Matroska copy here") }
+        let trimmed = span.seek is .Some(_) || span.skip is .Some(_) || span.long is .Some(_)
+        let pieces: Vec<mkv.Piece> = []
+        let cut_us = span.seek ?? span.skip ?? 0
+        if trimmed {
+            let f2 = mkv.File.read(fd, .Storable)?
+            let some: Vec<mkv.Track> = []
+            for x in picks { some.push(std.mem.replace(mut f2.tracks[x.number], mkv.Track {})) }
+            f2.tracks = move some
+            let new = mkv.convert(mut f2)?
+            if !new.notes.is_empty() { fail hand(new.notes[0]) }
+            // The takes follow the picked tracks in the same order.
+            let seek_shift = if matroska_reordered(new) { MKV_SEEK_BACK } else { 0 }
+            let key = matroska_key(new, span, seek_shift)?
+            if span.seek is .Some(_) && key is .None { fail hand("a seek into sound alone is left to ffmpeg") }
+            let (froms, ends) = matroska_bounds(new, span, seek_shift, key)?
+            for i in 0..picks.len() { pieces.push(mkv.Piece { track: picks[i].number, from: froms[i], end: ends[i] }) }
+        } else {
+            for x in picks { pieces.push(mkv.Piece { track: x.number, from: 0, end: f.tracks[x.number].packets.len() }) }
+        }
+        let pages: Vec<Page> = if p.m.info { [page_of_matroska(path, f, fd, input.size)?] } else { [] }
+        let w = mkv.write_copy(fd, f, pieces, place, cut_us) catch {
+            mp4.Bad { why } => fail hand(why)
+            std.sys.IoError { .. } => fail hand("the output cannot be written")
+        }
+        let told = Told { format: "matroska", size: .Some(w.size), until: .Some(w.until), video: w.video, audio: w.audio }
+        told.heads = say_copy(p, move pages, picks, "matroska", c.outputs[0].name, .None, "", "")
+        told
+    } catch {
+        mp4.Bad { why } => fail hand(why)
+        std.sys.IoError { .. } => fail hand("the input cannot be read or the output not written")
+        _ => ?
+    }
+}

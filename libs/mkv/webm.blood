@@ -174,13 +174,16 @@ pub fn Cluster.pour(mut c: Cluster, mut out: std.bytes.Bytes) {
 }
 
 /// The table for jumping: time and place of each cluster that begins with a key picture, places counted from the start of the segment.
-pub fn webm_cues(list: Vec<(u64, u64)>) -> std.bytes.Bytes {
+pub fn webm_cues(list: Vec<(u64, u64)>) -> std.bytes.Bytes { webm_cues_for(list, 1) }
+
+/// The same for key pictures of another track.
+pub fn webm_cues_for(list: Vec<(u64, u64)>, track: u64) -> std.bytes.Bytes {
     let all = std.bytes.Bytes.new()
     for (time, place) in list {
         let p = std.bytes.Bytes.new()
         put_number(mut p, 0xB3, time)
         let t = std.bytes.Bytes.new()
-        put_number(mut t, 0xF7, 1)
+        put_number(mut t, 0xF7, track)
         put_number(mut t, 0xF1, place)
         put_data(mut p, 0xB7, t)
         put_data(mut all, 0xBB, p)

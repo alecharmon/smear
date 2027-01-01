@@ -302,7 +302,7 @@ priv fn check_early(mut c: Command, format: str) fails { Hand } {
     let names = match format {
         "mp4" | "mov" | "ipod" | "adts" => if copied || format == "adts" { "f c ss t to map vn an sn dn movflags map_metadata bsf metadata" } else { "f c ss t to map vn an sn dn ar ac b q filter threads qp preset pix_fmt movflags crf g bf profile level tag s" }
         "webm" => if copied || c.inputs.len() > 1 { "f c map movflags" } else { "f c ss t to map an sn dn ar ac b q filter threads preset pix_fmt crf g profile level s" }
-        "matroska" => "f c map movflags",
+        "matroska" => "f c map movflags ss t to vn an sn dn",
         "segment" => "f c segment_time"
         "hls" => "f c map vn an sn dn hls_time hls_list_size hls_playlist_type hls_segment_filename hls_segment_type start_number"
         "image2" => "f c ss t to map an sn dn frames filter q start_number update lossless"

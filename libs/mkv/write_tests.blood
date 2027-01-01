@@ -1,0 +1,41 @@
+/// Tests of copying a part of a Matroska file into a new one.
+namespace mkv
+
+test "Matroska writer keeps the chosen packets and their bytes" {
+    provide { std.sys.MemFs } {
+        let tracks: Vec<Vec<u8>> = [picture([num(0x23E383, 100_000_000)]), aac([])]
+        let c = cluster(0, [simple(1, 0, [1u8, 2, 3, 4]), simple(2, 0, [5u8, 6, 7, 8]), simple(1, 100, [9u8, 10, 11, 12]), simple(2, 20, [13u8, 14, 15, 16]), simple(1, 200, [17u8, 18, 19, 20]), simple(1, 300, [21u8, 22, 23, 24]), simple(2, 40, [25u8, 26, 27, 28])])
+        std.sys.Fs.write("in.mkv", whole(tracks, [move c]))?
+        let fd = std.sys.Fs.open("in.mkv", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let f = File.read(fd, .Storable)?
+        let w = write_copy(fd, f, [Piece { track: 0, from: 1, end: 3 }], "out.mkv", 0)?
+        assert w.video == 8 && w.audio == 0 && w.until == 300_000
+        let out = std.sys.Fs.open("out.mkv", .Read)?
+        defer std.sys.Fs.close_quiet(move out)
+        let g = File.read(out, .Storable)?
+        assert g.tracks.len() == 1 && g.tracks[0].packets.len() == 2
+        assert g.tracks[0].packets[0].time == 0 && g.tracks[0].packets[0].size == 4
+        assert g.tracks[0].packets[1].time == 100
+        let b = std.bytes.Bytes.new()
+        assert std.sys.Fs.read_at(out, g.tracks[0].packets[0].pos, 4, mut b)? == 4
+        assert b.view_of() == [9u8, 10, 11, 12]
+    }
+}
+
+test "Matroska writer shifts times after taking time off the front" {
+    provide { std.sys.MemFs } {
+        let tracks: Vec<Vec<u8>> = [picture([num(0x23E383, 100_000_000)]), aac([])]
+        let c = cluster(0, [simple(1, 0, [1u8, 2, 3, 4]), simple(2, 0, [5u8, 6, 7, 8]), simple(1, 100, [9u8, 10, 11, 12]), simple(2, 20, [13u8, 14, 15, 16]), simple(1, 200, [17u8, 18, 19, 20]), simple(1, 300, [21u8, 22, 23, 24]), simple(2, 40, [25u8, 26, 27, 28])])
+        std.sys.Fs.write("in2.mkv", whole(tracks, [move c]))?
+        let fd = std.sys.Fs.open("in2.mkv", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let f = File.read(fd, .Storable)?
+        let _ = write_copy(fd, f, [Piece { track: 1, from: 1, end: 2 }], "out2.mkv", 20_000)?
+        let out = std.sys.Fs.open("out2.mkv", .Read)?
+        defer std.sys.Fs.close_quiet(move out)
+        let g = File.read(out, .Storable)?
+        assert g.tracks.len() == 1 && g.tracks[0].packets.len() == 1
+        assert g.tracks[0].packets[0].time == 0
+    }
+}

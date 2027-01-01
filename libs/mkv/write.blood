@@ -1,0 +1,220 @@
+/// Copies a part of a Matroska file into a new one, with the tracks and blocks that the caller chooses.
+///
+/// The new file keeps the codec settings and the common track fields of the input, numbers its tracks from 1, and writes
+/// every block as one packet without lacing. A final block keeps its duration and padding when it is still the last one.
+namespace mkv
+
+/// One track of the new file: the number of its track in `File.tracks` and the packets to keep, from `from` up to but not with `end`.
+pub struct Piece {
+    pub track: u64
+    pub from: u64
+    pub end: u64
+}
+
+/// What was written, in bytes and in thousandths of a second from the beginning of the new file.
+pub struct Written {
+    pub size: u64
+    pub video: u64
+    pub audio: u64
+    pub until: u64
+}
+
+/// Reads source bytes through a window that grows as packets are read.
+struct Packets {
+    from: u64 = 0
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn Packets.at(mut p: Packets, fd: std.os.Fd, at: u64, size: u64) -> u64 needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    if at < p.from || at + size > p.from + p.data.len() {
+        p.from = at
+        p.data.clear()
+        let got = std.sys.Fs.read_at(fd, p.from, std.num.max(size, 262144), mut p.data)?
+        if got < size { fail mp4.Bad { why: "the input became shorter while it was read" } }
+    }
+    at - p.from
+}
+
+/// The entry of one track. Refuses the rarer picture and sound fields that this writer does not copy.
+fn entry_of(t: Track, d: [u8], number: u64) -> std.bytes.Bytes fails { mp4.Bad } {
+    let bad = mp4.Bad { why: "a track of the input has fields that are not copied into Matroska here" }
+    if t.kind != PICTURE && t.kind != SOUND { fail bad }
+    if t.codec == .Other || t.closed != "" { fail mp4.Bad { why: "a track of the input cannot be copied" } }
+    if t.stretch != 1.0 || t.front.len != 0 || t.drop_front != 0 { fail bad }
+    if t.round || t.stereo || t.alpha || t.dolby != 0 || t.roll != 0.0 || t.mirrored[0] || t.mirrored[1] { fail bad }
+    if t.colour.has_light() { fail bad }
+    if t.settings.at + t.settings.len > d.len { fail bad }
+    let e = std.bytes.Bytes.new()
+    put_number(mut e, 0xD7, number)
+    put_number(mut e, 0x73C5, number)
+    put_number(mut e, 0x83, t.kind)
+    put_number(mut e, 0x9C, 0)
+    if !t.main { put_number(mut e, 0x88, 0) }
+    if t.forced { put_number(mut e, 0x55AA, 1) }
+    put_data(mut e, 0x22B59C, if t.language == "" { "und" } else { t.language })
+    if t.name != "" { put_data(mut e, 0x536E, t.name) }
+    put_data(mut e, 0x86, t.codec_id)
+    if t.settings.len > 0 { put_data(mut e, 0x63A2, d[t.settings.at..t.settings.at + t.settings.len]) }
+    if t.step > 0 { put_number(mut e, 0x23E383, t.step) }
+    if t.delay > 0 { put_number(mut e, 0x56AA, t.delay) }
+    if t.codec_id == "A_OPUS" { put_number(mut e, 0x56BB, 80_000_000) }
+    if t.kind == PICTURE {
+        if t.width == 0 || t.height == 0 { fail bad }
+        let v = std.bytes.Bytes.new()
+        put_number(mut v, 0xB0, t.width)
+        put_number(mut v, 0xBA, t.height)
+        if t.crop[0] > 0 { put_number(mut v, 0x54CC, t.crop[0]) }
+        if t.crop[1] > 0 { put_number(mut v, 0x54DD, t.crop[1]) }
+        if t.crop[2] > 0 { put_number(mut v, 0x54BB, t.crop[2]) }
+        if t.crop[3] > 0 { put_number(mut v, 0x54AA, t.crop[3]) }
+        if t.shown_width > 0 && (t.shown_width != t.width || t.unit != 0) { put_number(mut v, 0x54B0, t.shown_width) }
+        if t.shown_height > 0 && (t.shown_height != t.height || t.unit != 0) { put_number(mut v, 0x54BA, t.shown_height) }
+        if t.unit != 0 { put_number(mut v, 0x54B2, t.unit) }
+        let c = t.colour
+        let plain = c.matrix == 2 && c.transfer == 2 && c.primaries == 2 && c.range == 0 && c.siting[0] == 0 && c.siting[1] == 0
+        if !plain {
+            let b = std.bytes.Bytes.new()
+            if c.matrix != 2 { put_number(mut b, 0x55B1, c.matrix) }
+            if c.siting[0] != 0 { put_number(mut b, 0x55B7, c.siting[0]) }
+            if c.siting[1] != 0 { put_number(mut b, 0x55B8, c.siting[1]) }
+            if c.range != 0 { put_number(mut b, 0x55B9, c.range) }
+            if c.transfer != 2 { put_number(mut b, 0x55BA, c.transfer) }
+            if c.primaries != 2 { put_number(mut b, 0x55BB, c.primaries) }
+            if !b.is_empty() { put_data(mut v, 0x55B0, b.view_of()) }
+        }
+        put_data(mut e, 0xE0, v.view_of())
+    } else {
+        if t.channels == 0 || t.rate <= 0.0 { fail bad }
+        let a = std.bytes.Bytes.new()
+        put_real(mut a, 0xB5, t.rate)
+        if t.output_rate > 0.0 && t.output_rate != t.rate { put_real(mut a, 0x78B5, t.output_rate) }
+        put_number(mut a, 0x9F, t.channels)
+        if t.depth > 0 { put_number(mut a, 0x6264, t.depth) }
+        put_data(mut e, 0xE1, a.view_of())
+    }
+    move e
+}
+
+@derive(Copy)
+struct Cursor {
+    original: u64
+    number: u8
+    kind: u64
+    next: u64
+    end: u64
+    /// Padding of the final block in nanoseconds and its duration in ticks, when the original last packet remains last.
+    padding: u64 = 0
+    duration: u64 = 0
+}
+
+/// Copies the selected ranges of packets into `place`. `cut_us` is the time taken off the start of all streams, in
+/// millionths of a second; the new file moves its timestamps up so that the earliest packet begins at zero.
+pub fn write_copy(fd: std.os.Fd, f: File, pieces: Vec<Piece>, place: str, cut_us: u64, writer: str = "smear") -> Written needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    if f.tick != 1_000_000 { fail mp4.Bad { why: "the Matroska input counts time in an unusual way" } }
+    if pieces.is_empty() || pieces.len() > 126 { fail mp4.Bad { why: "the new file would have too many or no tracks" } }
+    let d = f.head.view_of()
+    let tracks = std.bytes.Bytes.new()
+    let cursors: Vec<Cursor> = []
+    let buffers: Vec<Packets> = []
+    let cut = mp4.scale(cut_us, 1, 1000)?.to_i64()
+    let lowest = std.i64.MAX
+    let video: u64 = 0
+    let audio: u64 = 0
+    let cue_track: u64 = 1
+    for k in 0..pieces.len() {
+        let p = pieces[k]
+        if p.track >= f.tracks.len() { fail mp4.Bad { why: "a track of the new file is not in the input" } }
+        let t = f.tracks[p.track]
+        if p.from >= p.end || p.end > t.packets.len() { fail mp4.Bad { why: "a track of the new file has no packets" } }
+        if t.kind == PICTURE && cue_track == 1 && k > 0 { cue_track = k + 1 }
+        let e = entry_of(t, d, k + 1)?
+        put_data(mut tracks, 0xAE, e.view_of())
+        for i in p.from..p.end {
+            let r = t.packets[i]
+            if r.time == LACED { fail mp4.Bad { why: "a packet shares its block with another" } }
+            lowest = std.num.min(lowest, r.time)
+            if t.kind == PICTURE { video += r.size.to_u64() } else { audio += r.size.to_u64() }
+        }
+        let padding = if p.end == t.packets.len() { t.drop_end } else { 0 }
+        let duration = if p.end == t.packets.len() { t.last_length } else { 0 }
+        cursors.push(Cursor { original: p.track, number: (k + 1).to_u8(), kind: t.kind, next: p.from, end: p.end, padding, duration })
+        buffers.push(Packets {})
+    }
+    let shift = if lowest < cut { cut - lowest } else { 0 }
+    let end: u64 = 0
+    for k in 0..pieces.len() {
+        let p = pieces[k]
+        let t = f.tracks[p.track]
+        let step = if t.step > 0 { mp4.scale(t.step, 1, 1_000_000)? } else { 0 }
+        for i in p.from..p.end {
+            let r = t.packets[i]
+            let at = r.time - cut + shift
+            if at < 0 { fail mp4.Bad { why: "a packet of the new file begins before zero" } }
+            let dur = if i + 1 == p.end && p.end == t.packets.len() && t.last_length > 0 { t.last_length } else { step }
+            end = std.num.max(end, at.to_u64() + dur)
+        }
+    }
+    let m = WebmMarks {}
+    let bytes = webm_head(tracks.view_of(), writer, true, mut m, true)
+    let out = std.sys.Fs.open(place, .ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close(move out)?
+    let cluster = Cluster { out: move bytes }
+    let cues: Vec<(u64, u64)> = []
+    let written = 0u64
+    while true {
+        let pick: i64 = -1
+        let best: u64 = std.u64.MAX
+        for i in 0..cursors.len() {
+            let c = cursors[i]
+            if c.next >= c.end { continue }
+            let r = f.tracks[c.original].packets[c.next]
+            if r.time == LACED { fail mp4.Bad { why: "a packet shares its block with another" } }
+            let at = r.time - cut + shift
+            if at < 0 { fail mp4.Bad { why: "a packet of the new file begins before zero" } }
+            let time = at.to_u64()
+            if time < best || (time == best && pick >= 0 && cursors[pick.to_u64()].kind != PICTURE && c.kind == PICTURE) {
+                best = time
+                pick = i.to_i64()
+            }
+        }
+        if pick < 0 { break }
+        let i = pick.to_u64()
+        let c = cursors[i]
+        let t = f.tracks[c.original]
+        let r = t.packets[c.next]
+        let video_key = c.kind == PICTURE && r.key
+        if cluster.is_full(best, video_key) {
+            cluster.seal()?
+            if cluster.out.len() >= 1_048_576 {
+                mp4.write_whole(out, written, cluster.out)?
+                written += cluster.out.len()
+                cluster.out.clear()
+            }
+            if video_key {
+                if !cues.is_empty() && best <= cues[cues.len() - 1].0 { fail mp4.Bad { why: "the keyframes are out of order" } }
+                cues.push((best, written + cluster.out.len() - m.start))
+            }
+            cluster.pack(best)
+        }
+        let at = buffers[i].at(fd, r.pos, r.size.to_u64())?
+        let data = buffers[i].data.view_range(at, at + r.size.to_u64())
+        let pad = if c.next + 1 == c.end && c.padding != 0 { c.padding } else { 0 }
+        let dur = if c.next + 1 == c.end && c.duration != 0 { c.duration } else { 0 }
+        cluster.add(c.number, best, r.key, data, pad, dur)
+        let next = c.next + 1
+        cursors[i] = Cursor { original: c.original, number: c.number, kind: c.kind, next, end: c.end, padding: c.padding, duration: c.duration }
+    }
+    cluster.seal()?
+    let index = written + cluster.out.len() - m.start
+    cluster.out.push_bytes(webm_cues_for(cues, cue_track))
+    mp4.write_whole(out, written, cluster.out)?
+    written += cluster.out.len()
+    let patch = std.bytes.Bytes.new()
+    put_long_size(mut patch, .Some(written - m.start))
+    mp4.write_whole(out, m.size, patch)?
+    mp4.write_whole(out, m.seek, webm_seek(m, index))?
+    patch.clear()
+    patch.push_u64_be(end.to_f64().to_bits())
+    mp4.write_whole(out, m.length, patch)?
+    Written { size: written, video, audio, until: end * 1000 }
+}

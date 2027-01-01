@@ -127,9 +127,10 @@ pub fn matroska_job(mut c: Command, format: str, place: str, p: Pulse, texts: bo
     let path = c.inputs[0].name.clone()
     if format == "ipod" { fail hand("Matroska to M4A") }
     if texts && format != "mp4" { fail hand("subtitles in a file of the kind $format") }
-    for g in c.inputs[0].given { fail hand("${g.written} is not used for this here") }
-    // Asked before a long file is read.
-    for x in ["ss", "t", "to"] { if c.outputs[0].has(x) { fail hand("a part of a Matroska file is copied") } }
+    let span = Span.take(mut c.inputs[0], mut c.outputs[0])?
+    if span.seek is .Some(_) && span.skip is .Some(_) { fail hand("-ss is given for the input and for the output") }
+    for g in c.inputs[0].given { if !g.used { fail hand("${g.written} is not used for this here") } }
+    let trimmed = span.seek is .Some(_) || span.skip is .Some(_) || span.long is .Some(_)
     let (fd, input) = open_plain(path)?
     defer std.sys.Fs.close_quiet(move fd)
     try {
@@ -142,6 +143,7 @@ pub fn matroska_job(mut c: Command, format: str, place: str, p: Pulse, texts: bo
         let picks = choose_with(mut c.outputs[0], [kinds.clone()], texts)?
         let words: Vec<u64> = [i for i in 0..picks.len() if kinds[picks[i].number] == .Text]
         if !texts && !words.is_empty() { fail hand("subtitles would be copied into MP4") }
+        if trimmed && !words.is_empty() { fail hand("subtitles are cut") }
         let named = if texts { languages_of(mut c.outputs[0], words.len())? } else { [] }
         let double = if texts { double_codec(c.outputs[0], words) } else { "" }
         if c.leftover() is .Some(x) { fail hand("$x is not used for this here") }
@@ -156,6 +158,7 @@ pub fn matroska_job(mut c: Command, format: str, place: str, p: Pulse, texts: bo
         for t in f.tracks { if t.kind != 17 { others += 1 } }
         if picks.len() - words.len() != others { fail hand("not every stream of the input is wanted") }
         let web = f.kind == "webm" && f.tracks.len() == 2 && f.tracks[0].codec == .Vp9 && f.tracks[1].codec == .Opus
+        if trimmed && web { fail hand("a part of a WebM file is copied") }
         let pages: Vec<Page> = if p.m.info || web { [page_of_matroska(path, f, fd, input.size)?] } else { [] }
         // The package takes every track, so the others are taken out.
         let some: Vec<mkv.Track> = []
@@ -190,6 +193,7 @@ pub fn matroska_job(mut c: Command, format: str, place: str, p: Pulse, texts: bo
         }
         let new = mkv.convert(mut f)?
         if !new.notes.is_empty() { fail hand(new.notes[0]) }
+        if trimmed { trim_matroska_new(mut new, span)? }
         if web {
             web_picture_tags(mut new.movie, pages[0].lines[0])?
             new.timescale = 1000

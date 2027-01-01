@@ -339,6 +339,11 @@ fn webm_selection(mut c: Command, matroska: bool = false) -> Vec<Stream> fails {
 
 pub fn webm_job(mut c: Command, place: str, p: Pulse, format: str) -> Told needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Hand } {
     let matroska = format == "matroska"
+    if matroska && c.inputs.len() == 1 && container_of(c.inputs[0].name)? == .Matroska &&
+       (c.inputs[0].has("ss") || c.inputs[0].has("t") || c.inputs[0].has("to") ||
+        c.outputs[0].has("ss") || c.outputs[0].has("t") || c.outputs[0].has("to")) {
+        return matroska_copy_job(mut c, place, p)?
+    }
     let picks = webm_selection(mut c, matroska)?
     let (v, _) = open_plain(c.inputs[0].name)?
     defer std.sys.Fs.close_quiet(move v)

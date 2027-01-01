@@ -1,0 +1,72 @@
+/// Choosing the part of a Matroska recording for a stream copy, without files.
+namespace dropin
+
+priv fn trim_film() -> mp4.Movie {
+    let m = mp4.Movie { size: 0, brand: 0, timescale: 1000, head: std.bytes.Bytes.new() }
+    m.tracks.push(mp4.Track { handler: mp4.VIDEO, timescale: 1000 })
+    m.tracks.push(mp4.Track { handler: mp4.AUDIO, timescale: 1000 })
+    m
+}
+
+priv fn trim_takes(reordered: bool) -> (Vec<mp4.Take>, u64) {
+    let video: Vec<mp4.Packet> = []
+    for i in 0..21u64 {
+        let k = i.to_i64()
+        let shift = if reordered { -200 } else { 0 }
+        video.push(mp4.Packet { dts: k * 100 + shift, pts: k * 100, duration: 100, size: 10, pos: i, key: i % 10 == 0, entry: 1 })
+    }
+    let audio: Vec<mp4.Packet> = []
+    for i in 0..101u64 {
+        let k = i.to_i64()
+        let start = k * 20 - 20
+        audio.push(mp4.Packet { dts: start, pts: start, duration: 20, size: 10, pos: 1000 + i, key: true, entry: 1 })
+    }
+    let ve = if reordered { 200 } else { 0 }
+    let vt = mp4.Take { track: 0, packets: move video, edits: [mp4.Edit { length: 2100, start: ve, rate: 0x10000 }] }
+    let at = mp4.Take { track: 1, packets: move audio, edits: [mp4.Edit { length: 2000, start: 20, rate: 0x10000 }] }
+    ([move vt, move at], 1000)
+}
+
+test "Matroska trimming seeks back for reordered pictures and starts sound after the key clock" {
+    let (takes, timescale) = trim_takes(true)
+    let m = trim_film()
+    let new = mkv.New { movie: m, takes, timescale, held: [], notes: [] }
+    let span = Span { seek: .Some(1_000_000) }
+    let key = matroska_key(new, span, MKV_SEEK_BACK)?
+    let (froms, _) = matroska_bounds(new, span, MKV_SEEK_BACK, key)?
+    // The look-back puts the seek before the key picture at one second, so the first key picture is chosen.
+    assert froms[0] == 0
+    // Sound starts at its first packet at or after the key picture's decode clock.
+    assert froms[1] == 0
+    let (takes, timescale) = trim_takes(false)
+    let m = trim_film()
+    let new = mkv.New { movie: m, takes, timescale, held: [], notes: [] }
+    assert !matroska_reordered(new)
+    let key = matroska_key(new, span, 0)?
+    let (froms, _) = matroska_bounds(new, span, 0, key)?
+    assert froms[0] == 10
+    assert froms[1] == 51
+}
+
+test "Matroska trimming keeps packets before an output end and still numbers edits in milliseconds" {
+    let (takes, timescale) = trim_takes(true)
+    let m = trim_film()
+    let f = mkv.New { movie: m, takes, timescale, held: [], notes: [] }
+    trim_matroska_new(mut f, Span { long: .Some(500_000) })?
+    assert f.timescale == 1000 && f.movie.timescale == 1000
+    assert new_take_count(f) == (7, 26)
+    assert f.takes[0].packets[0].key && f.takes[0].packets[0].pos == 0
+    assert f.takes[1].packets[0].pos == 1000
+    assert f.takes[0].edits.len() == 1 && f.takes[0].edits[0].length > 0
+}
+
+test "Matroska trimming leaves uneven reordered pictures to ffmpeg" {
+    let (takes, timescale) = trim_takes(true)
+    takes[0].packets[5].dts += 30
+    let f = mkv.New { movie: trim_film(), takes, timescale, held: [], notes: [] }
+    assert (try trim_matroska_new(mut f, Span { long: .Some(500_000) })) is .Err(_)
+}
+
+priv fn new_take_count(n: mkv.New) -> (u64, u64) {
+    (n.takes[0].packets.len(), n.takes[1].packets.len())
+}
