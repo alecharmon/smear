@@ -43,6 +43,7 @@ priv fn words() -> Vec<Word> { [
     // For one file.
     Word { name: "f", shape: .Value },
     Word { name: "ss", shape: .Value },
+    Word { name: "sseof", shape: .Value },
     Word { name: "t", shape: .Value },
     Word { name: "to", shape: .Value },
     Word { name: "map", shape: .Value, many: true },

@@ -69,6 +69,20 @@ test "samples of ten bits become pixels" {
     assert Finish { paper: .Plain, w: 2, h: 2, framed: true }.each(s) == 18
 }
 
+test "RGB48 shares chroma only at even widths when the input location is known" {
+    let s = Sheet { w: 4, h: 2, grain: .Planar, depth: 10 }
+    let src = std.bytes.Bytes.new()
+    // Flat luma and Cr, increasing Cb: the blue channel shows the sampling positions.
+    for v in [512u16, 512, 512, 512, 512, 512, 512, 512, 400, 624, 512, 512] { src.push_u16_le(v) }
+    for w in [3u64, 4] {
+        let p = Press.new(s, Finish { paper: .Png, w, h: 2, filter: .Bilinear, rgb_chroma: .Some(.Left) })?
+        let out = std.bytes.Bytes.new()
+        provide { std.tasks.PoolTasks } { p.make(src.view_of(), mut out)? }
+        assert (p.one[4] == p.one[10]) == (w == 4)
+        assert p.one[10] < p.one[16]
+    }
+}
+
 test "parts of a file on a server are asked for together when the gaps are small" {
     assert joined_parts([(900_000, 10), (0, 100), (50_000, 100)], 1_000_000) == [(0u64, 50_100u64), (900_000, 10)]
     // Beyond the end nothing is asked for.

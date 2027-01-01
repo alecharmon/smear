@@ -18,7 +18,7 @@ Done here, as far as the input is of a common kind (docs/dropin.md has the whole
     merging video and audio into WebM or MKV        -c copy -map 0:v:0 -map 1:a:0
     two-track MP4 to MKV                            -c copy
     MP4 to HLS                                      -c copy -hls_time 6 -hls_playlist_type vod
-    sound out of MP4, MP3, FLAC, Opus and WAV       to WAV, FLAC, raw samples, AAC; -ar, -ac, -ss, -t, -af volume=..., -af volumedetect
+    sound out of MP4, MP3, FLAC, Opus and WAV       to WAV, FLAC, raw samples, AAC; -ar, -ac, -ss, -t, -af volume=..., -af volumedetect, -af silencedetect
     pictures out of H.264, HEVC and VP9 films       to PNG and JPEG; -ss, -frames:v, -vf fps=...,scale=...
     GIF out of H.264 and HEVC films                 -vf fps=...,scale=..., with or without palettegen and paletteuse
     raw video out of HEVC films                     -f rawvideo, -pix_fmt rgb24, -f yuv4mpegpipe

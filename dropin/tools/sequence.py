@@ -57,12 +57,18 @@ def check(tool, root):
         assert len(raw) == len(expected) * 64 * 48
         assert all(abs(a - b) <= 4 for a, b in zip(raw[::64 * 48], expected))
 
+    for extra in [("-crf", "20"), ("-crf", "23", "-preset", "medium"), ("-crf", "30", "-movflags", "+faststart"), ("-crf", "14"), ("-preset", "slow")]:
+        run(*extra, succeeds=True)
+        data = movie.read_bytes()
+        assert data.index(b"moov") < data.index(b"mdat")
     original = movie.read_bytes()
     run(over="-n")
     assert movie.read_bytes() == original
     movie.unlink()
     run(rate="0")
     run("-vf", "hflip")
+    for extra in [("-crf", "x"), ("-crf", "60"), ("-preset", "nosuch"), ("-g", "10"), ("-b:v", "1M"), ("-movflags", "frag_keyframe")]:
+        run(*extra)
     run(start=100)
     bad = root / "img0012.png"
     bad.unlink()

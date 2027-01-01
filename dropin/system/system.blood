@@ -67,9 +67,41 @@ pub fn mask() -> u32 needs { Kernel } {
     old
 }
 
-/// Whether the file at `path`, not followed when it is a link, has the owner and the group that a new file of this process gets. Places of the
+priv const FOLDER_ATTRS: u32 = 0x8000_0000 | 0x8000 | 0x10000
+
+priv fn returned_group(got: [u32]) -> Option<u32> {
+    // A missing attribute can leave a zero in the buffer. Zero itself is a valid group (wheel).
+    if got.len() < 8 || got[0] < 32 || got[1] != FOLDER_ATTRS { return .None }
+    .Some(got[7])
+}
+
+test "a missing folder group is distinct from wheel" {
+    let reply = [32u32, FOLDER_ATTRS, 0, 0, 0, 0, 501, 0]
+    assert returned_group(reply) == .Some(0)
+    reply[7] = 20
+    assert returned_group(reply) == .Some(20)
+    reply[0] = 28
+    assert returned_group(reply) == .None
+    reply[0] = 32
+    reply[1] = 0x8000_0000 | 0x8000
+    assert returned_group(reply) == .None
+}
+
+/// The group that a new file in `folder` gets on macOS: that of the folder, whatever the group of the process is.
+priv fn group_of(folder: str) -> Option<u32> needs { Kernel } fails { std.os.Errno, std.Malformed } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(folder)?
+        let wanted = [5u32, FOLDER_ATTRS, 0, 0, 0, 0]
+        let got = [0u32; 64]
+        // The folder may be a link, as /tmp is, so it is followed.
+        let _ = Kernel.attrs(name, wanted, mut got, 256, 0)?
+        returned_group(got)
+    }
+}
+
+/// Whether the file at `path`, not followed when it is a link, has the owner and the group that a new file of this process gets in `folder`. Places of the
 /// fields as in statx(2): `stx_uid` at byte 20 and `stx_gid` at byte 24.
-pub fn is_mine(path: str) -> bool needs { Kernel } {
+pub fn is_mine(path: str, folder: str) -> bool needs { Kernel } {
     let d = [0u8; 256]
     provide { std.mem.Arena } {
         try {
@@ -84,7 +116,7 @@ pub fn is_mine(path: str) -> bool needs { Kernel } {
                 // Skip the byte count and returned bitmaps. Require VREG,
                 // no special flags and no extended security descriptor.
                 if got[0] < 40 || got[1] != ordinary || got[6] != 1 || got[9] != 0 { return false }
-                if got[7] != Kernel.geteuid() || got[8] != Kernel.getegid() { return false }
+                if got[7] != Kernel.geteuid() || group_of(folder)? != .Some(got[8]) { return false }
                 // Replacing a file would discard user annotations, resource
                 // forks or quarantine. Only accept automatic provenance.
                 let n = Kernel.listxattr(name, mut d, 256, 1)?

@@ -1,0 +1,210 @@
+/// A single, stable MPEG-TS program (H.222.0, 2.4). The HLS recorder can
+/// recover from lost packets and choose a stream; extraction must do neither.
+namespace dropin
+
+priv struct TransportAudio {
+    map: hls.Map = hls.Map {}
+    kinds: Vec<Kind> = []
+    pat: Vec<u8> = []
+    pmt: Vec<u8> = []
+    service: str = ""
+    program: u64 = 0
+    counters: Vec<u8> = Vec.filled(8192, 255)
+    pes: std.bytes.Bytes = std.bytes.Bytes.new()
+    first: u64 = 0
+    last: u64 = 0
+    picture: u64 = 0
+    end: u64 = 0
+    bytes: u64 = 0
+    song: aac.Song = aac.Song { rate: 0, rate_index: 0, channels: 0, place: [], size: [], pieces: [] }
+}
+
+/// Only single-section tables, with a single program, one ADTS stream
+/// and at most one video PID. A new version needs a new stream selection.
+priv fn TransportAudio.table(mut a: TransportAudio, pid: u64, body: [u8]) fails { Hand } {
+    let odd = hand("unsupported or changing transport stream tables")
+    if body.len() < 17 || body[0] != 0 { fail odd }
+    let n = 3 + (std.bytes.load_u16_be(body, 2).to_u64() & 0xFFF)
+    if n < 16 || n + 1 > body.len() { fail odd }
+    for b in body[n + 1..] { if b != 255 { fail odd } }
+    let t = body[1..n + 1]
+    if hls.crc(t) != 0 || t[6] != 0 || t[7] != 0 { fail odd }
+    if pid == 17 {
+        let (program, service) = service_of(t)?
+        if a.program != 0 && (a.program != program || a.service != service) { fail odd }
+        a.program = program
+        a.service = move service
+    } else if pid == 0 {
+        if !a.pat.is_empty() {
+            if t != a.pat.view_of() { fail odd }
+            return
+        }
+        let rows = hls.read_programs(t)
+        if n != 16 || rows.len() != 1 || rows[0].1 < 32 || rows[0].1 == 8191 { fail odd }
+        a.map.program = rows[0].0
+        a.map.pid = rows[0].1
+        a.pat = t.to_vec()
+    } else {
+        if !a.pmt.is_empty() {
+            if t != a.pmt.view_of() { fail odd }
+            return
+        }
+        let .Some((program, list)) = hls.read_streams(t) else { fail odd }
+        if program != a.map.program || list.len() > 2 || std.bytes.load_u16_be(t, 10) & 0xFFF != 0 { fail odd }
+        let at = 12u64
+        for s in list {
+            if s.pid < 32 || s.pid == 8191 || s.pid == pid { fail odd }
+            let more = std.bytes.load_u16_be(t, at + 3).to_u64() & 0xFFF
+            at += 5
+            if more != 0 && (at + more > n - 4 || more != 6 || s.kind != 15 || t[at] != 10 || t[at + 1] != 4 || t[at + 5] != 0) { fail odd }
+            at += more
+            if s.kind == 15 && a.map.audio == hls.NO_PID {
+                a.map.audio = s.pid
+                a.map.language = s.language
+                a.kinds.push(.Audio)
+            } else if (s.kind == 0x1B || s.kind == 0x24 || s.kind == 2) && a.map.video == hls.NO_PID {
+                a.map.video = s.pid
+                a.kinds.push(.Video)
+            } else { fail odd }
+        }
+        if at != n - 4 || a.map.audio == hls.NO_PID || a.map.audio == a.map.video { fail odd }
+        a.pmt = t.to_vec()
+    }
+}
+
+/// A PES holds whole ADTS frames. Index the raw packets in a bounded
+/// audio-only scratch file; neither video nor the full TS is copied.
+priv fn TransportAudio.flush(mut a: TransportAudio, out: std.os.Fd) needs { std.sys.Fs } fails { Hand, std.sys.IoError } {
+    let odd = hand("damaged or discontinuous AAC in the transport stream")
+    let d = a.pes.view_of()
+    let .Some((pts, start)) = time_of(d) else { fail odd }
+    if d[3] & 0xE0 != 0xC0 || std.bytes.load_u16_be(d, 4).to_u64() + 6 != d.len() ||
+       d[6] & 0xF0 != 0x80 || d[7] != 0x80 || start != 14 || d[9] & 0xF1 != 0x21 || d[11] & 1 == 0 || d[13] & 1 == 0 { fail odd }
+    if a.song.place.is_empty() { a.first = pts } else {
+        // The first and current PTS can each be rounded by half a tick.
+        let expected = a.song.place.len() * 1024 * 90000
+        if pts <= a.last { fail odd }
+        let elapsed = (pts - a.first) * a.song.rate
+        if elapsed > expected + a.song.rate || expected > elapsed + a.song.rate { fail odd }
+    }
+    a.last = pts
+    let at = start
+    while at < d.len() {
+        let .Some(f) = hls.read_adts(d, at) else { fail odd }
+        let v = f.voice
+        if v.profile != 1 || v.channels < 1 || v.channels > 2 || v.rate >= aac.RATES.len() ||
+           f.head != 7 || f.blocks != 1 || f.size <= f.head || at + f.size > d.len() { fail odd }
+        if a.song.place.is_empty() {
+            a.song.rate_index = v.rate
+            a.song.rate = aac.RATES[v.rate]
+            a.song.channels = v.channels
+        }
+        if v.rate != a.song.rate_index || v.channels != a.song.channels || a.song.place.len() >= mp4.MOST { fail odd }
+        a.song.place.push(a.bytes + at + f.head)
+        a.song.size.push((f.size - f.head).to_u32())
+        at += f.size
+    }
+    a.bytes += d.len()
+    if a.bytes > 512 * 1024 * 1024 { fail hand("too much transport audio") }
+    std.sys.Fs.write_all(out, d)?
+    a.pes.clear()
+}
+
+priv fn TransportAudio.packet(mut a: TransportAudio, d: [u8], out: std.os.Fd) needs { std.sys.Fs } fails { Hand, std.sys.IoError } {
+    let odd = hand("damaged or discontinuous transport stream")
+    if d[0] != 0x47 || d[1] & 0x80 != 0 || d[3] & 0xC0 != 0 || d[3] & 0x30 == 0 { fail odd }
+    let pid = std.bytes.load_u16_be(d, 1).to_u64() & 0x1FFF
+    if pid == 8191 { return }
+    let first = d[1] & 0x40 != 0
+    let from = 4u64
+    if d[3] & 0x20 != 0 {
+        from += 1 + d[4].to_u64()
+        // Ordinary adaptation fields: flags, optional PCR, stuffing.
+        if d[4] != 0 {
+            if d[5] & 0x8F != 0 || (d[5] & 0x10 != 0 && d[4] < 7) { fail odd }
+            let start: u64 = if d[5] & 0x10 != 0 { 12 } else { 6 }
+            if from > 188 { fail odd }
+            for b in d[start..from] { if b != 255 { fail odd } }
+        }
+    }
+    if d[3] & 0x10 == 0 {
+        if from != 188 || first || (a.counters[pid] != 255 && d[3] & 15 != a.counters[pid]) { fail odd }
+        return
+    }
+    let count = d[3] & 15
+    if from >= 188 || (a.counters[pid] != 255 && count != (a.counters[pid] + 1) & 15) { fail odd }
+    a.counters[pid] = count
+    let body = d[from..]
+    if pid == 0 || pid == 17 || pid == a.map.pid {
+        if !first { fail odd }
+        a.table(pid, body)?
+    } else if pid == a.map.audio {
+        if first && !a.pes.is_empty() { a.flush(out)? }
+        if (!first && a.pes.is_empty()) || a.pes.len() + body.len() > 65541 { fail odd }
+        a.pes.push_bytes(body)
+    } else if pid == a.map.video {
+        if first {
+            let .Some((pts, _)) = time_of(body) else { fail odd }
+            if a.end == 0 { a.picture = pts }
+            a.end = std.num.max(a.end, pts + 1)
+        } else if a.end == 0 { fail odd }
+    } else { fail odd }
+}
+
+fn transport_sound(path: str, fd: std.os.Fd, size: u64, temp: str, info: bool) -> Source needs { std.sys.Fs } fails { Hand, std.sys.IoError } {
+    let odd = hand("incomplete transport stream")
+    if size % 188 != 0 { fail odd }
+    let out = std.sys.Fs.open(temp, .ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close(move out)?
+    let a = TransportAudio {}
+    let pos = 0u64
+    while pos < size {
+        let n = std.num.min(size - pos, 4096 * 188)
+        let b = piece(fd, pos, n)?
+        if b.len() != n { fail odd }
+        for i in 0..n / 188 { a.packet(b.view_range(i * 188, i * 188 + 188), out)? }
+        pos += n
+    }
+    if a.pes.is_empty() || (a.program != 0 && a.program != a.map.program) || (a.map.video != hls.NO_PID && a.end == 0) { fail odd }
+    a.flush(out)?
+    let samples = a.song.place.len() * 1024
+    a.song.pieces.push((0, samples))
+    let page: Option<Page> = if info { .Some(a.description(path, size)?) } else { .None }
+    let (rate, channels) = (a.song.rate, a.song.channels)
+    let packets = PacketAudio { samples, page: move page, song: .Some(move a.song) }
+    let track = if a.kinds[0] == .Audio { 0u64 } else { 1u64 }
+    Source { path: temp.clone(), coding: .Aac, rate, track, channels, depth: 32, tags: Tags {}, kinds: move a.kinds, packets: .Some(move packets) }
+}
+
+priv fn TransportAudio.description(a: TransportAudio, path: str, size: u64) -> Page needs { std.sys.Fs } fails { Hand } {
+    let odd = hand("unsupported transport stream description")
+    let rate = a.song.rate
+    let start = if a.end == 0 { a.first } else { std.num.min(a.first, a.picture) }
+    let page = Page { format: "mpegts", name: path.clone(), more: "  Program ${a.map.program} \n${a.service}" }
+    // Like the TS probe, estimate the end from the last explicit PES time.
+    let end = a.last + 1024 * 90000 / rate
+    if a.end != 0 {
+        let o = opening_of(front_of(path, 3_000_000)?, true, a.kinds[0] == .Audio)?
+        let .Some(k) = o.looks else { fail odd }
+        let .Some(r) = k.rate else { fail odd }
+        if k.fields || r.n == 0 || 90000 * r.per % r.n != 0 { fail odd }
+        end = std.num.max(end, a.end - 1 + 90000 * r.per / r.n)
+        let v = Line { kind: .Video, codec: "h264 (${k.profile})", id: "[0x${hex_of(a.map.video)}]", start: .Some((a.picture * 100 + 4) / 9),
+                       tag: "([27][0][0][0] / 0x001B)", mean: r, usual: r, units: Rate { n: 90000 } }
+        dress(mut v, move k, .None)?
+        page.lines.push(move v)
+    }
+    let us = ((end - start) * 100 + 4) / 9
+    page.long = long_text(.Some(us), .Some(((start * 100 + 4) / 9).to_i64()), rate_for(size, us))
+    let n = std.num.min(a.song.size.len(), (5 * rate + 1023) / 1024)
+    let bytes = 0u64
+    for i in 0..n { bytes += 7 + a.song.size[i].to_u64() }
+    let language = if a.map.language == 0x55C4 { "" } else { mp4.language(a.map.language) }
+    page.lines.push(Line { codec: "aac (LC)", language, id: "[0x${hex_of(a.map.audio)}]", start: .Some((a.first * 100 + 4) / 9),
+                           tag: "([15][0][0][0] / 0x000F)", looks: "$rate Hz, ${channels_name(a.song.channels)?}, fltp", rate: bytes * 8 * rate / (1024 * n) })
+    if a.kinds[0] == .Audio && page.lines.len() == 2 {
+        let video = page.lines.try_remove(0) ?? fail odd
+        page.lines.push(move video)
+    }
+    page
+}

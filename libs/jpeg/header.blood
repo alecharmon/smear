@@ -25,6 +25,8 @@ pub const MOST_PIXELS: u64 = 268435456
 pub struct State {
     steps: [[u16; 64]; 4], has_steps: [bool; 4], dc: [Decoding; 4], ac: [Decoding; 4], restart: u64
     header: Option<Header>, orientation: u64, adobe: Option<u8>, jfif: bool
+    /// Require one complete image with square pixels and no application metadata.
+    plain: bool = false
 }
 
 pub fn State.new() -> State {
@@ -44,18 +46,32 @@ priv fn two(d: [u8], at: u64) -> u64 { d[at].to_u64() * 256 + d[at + 1].to_u64()
 pub fn State.next_scan(mut s: State, d: [u8], mut at: u64) -> Option<Scan> fails { Bad } {
     loop {
         // Bytes that belong to nothing are skipped, as other readers do.
+        if s.plain && at < d.len() && d[at] != 255 { fail Bad { why: "expected a JPEG marker" } }
         while at < d.len() && d[at] != 255 { at += 1 }
         while at < d.len() && d[at] == 255 { at += 1 }
-        if at >= d.len() { return .None }
+        if at >= d.len() {
+            if s.plain { fail Bad { why: "the JPEG has no end marker" } }
+            return .None
+        }
         let kind = d[at]
         at += 1
-        if kind == 0 || kind == 1 || (kind >= 0xD0 && kind <= 0xD8) { continue }
-        if kind == 0xD9 { return .None }
+        if kind == 0 || kind == 1 || (kind >= 0xD0 && kind <= 0xD8) {
+            if s.plain { fail Bad { why: "unexpected JPEG marker" } }
+            continue
+        }
+        if kind == 0xD9 {
+            if s.plain && at != d.len() { fail Bad { why: "extra data after the JPEG" } }
+            return .None
+        }
         if d.len() - at < 2 { fail Bad { why: "the file ends in the middle of a marker" } }
         let n = two(d, at)
         if n < 2 || n > d.len() - at { fail Bad { why: "the file ends in the middle of a marker, or its length is wrong" } }
         let body = d[at + 2..at + n]
         at += n
+        if s.plain && kind >= 0xE0 && kind <= 0xEF {
+            if kind != 0xE0 || !body.starts_with(b"JFIF\x00") { fail Bad { why: "the JPEG has extra information" } }
+            if body.len() < 14 || two(body, 8) != two(body, 10) { fail Bad { why: "expected square JPEG pixels" } }
+        }
         if kind == 0xC4 { s.codes(body)? }
         else if kind == 0xDB { s.quantizers(body)? }
         else if kind == 0xDD {

@@ -29,10 +29,15 @@ fn rules() -> Vec<Rule> { [
     Rule { job: "sample rate", who: .Ours, why: "native sample rate conversion" },
     Rule { job: "volume", who: .Ours, why: "apply a constant gain to PCM samples" },
     Rule { job: "loudnorm", who: .Ours, why: "single-pass normalization for mono or stereo" },
+    // Listening.
+    Rule { job: "silencedetect", who: .Ours, why: "find silences without looking at every sample" },
+    Rule { job: "silencedetect: vorbis", who: .Theirs, why: "decoder differences can shift silence boundaries" },
+    Rule { job: "silencedetect: flac", who: .Theirs, why: "the system decoder is faster for this" },
     // Films.
     Rule { job: "film to hevc: medium", who: .Ours, why: "medium HEVC preset" },
     Rule { job: "film to hevc: other qualities", who: .Theirs, why: "the requested CRF is outside the default HEVC range" },
-    Rule { job: "PNG sequence to h264", who: .Ours, why: "encode numbered RGB PNG files as H.264" },
+    Rule { job: "PNG sequence to h264", who: .Ours, why: "encode numbered RGB or RGBA PNG files as H.264" },
+    Rule { job: "JPEG sequence to h264", who: .Ours, why: "encode numbered JPEG files as H.264" },
     Rule { job: "film to prores", who: .Ours, why: "ProRes 422 HQ encoding" },
     Rule { job: "film to vp9", who: .Ours, why: "VP9 with Opus in WebM" },
     Rule { job: "film to h264", who: .Theirs, why: "the requested encoder settings are outside the default H.264 presets" },

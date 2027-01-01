@@ -422,6 +422,9 @@ priv fn dress_video(mut s: Stream, d: [u8], e: mp4.Span, t: mp4.Track, first: [u
             "avcC" => {
                 looks = .Some(looks_of_settings(b, false)?)
                 s.settings = b.len()
+                // ISO/IEC 14496-15. After configurationVersion, avcC carries
+                // the three bytes used in the RFC 6381 AVC codec string.
+                s.avc_code = std.bytes.load_u32_be(b, 0).to_u64() & 0xFFFFFF
                 s.counted = (b[4] & 3).to_u64() + 1
                 s.unit = s.counted
             }
@@ -644,19 +647,19 @@ priv fn chapters_of_nero(d: [u8], long: i64) -> Vec<Chapter> fails { Hand } {
 }
 
 /// Reads the headers. `packets` says that the list of packets is wanted too.
-pub fn report_of_movie(name: str, fd: std.os.Fd, packets: bool) -> Report needs { std.sys.Fs } fails { Hand } {
+pub fn report_of_movie(name: str, fd: std.os.Fd, packets: bool, modern: bool = false) -> Report needs { std.sys.Fs } fails { Hand } {
     let front = read_some(fd, 0, 256)?
     let m = mp4.Movie.read(fd) catch {
         mp4.Bad { why } => fail hand(why)
         std.sys.IoError { .. } => fail hand("the input cannot be read")
     }
-    try { read_movie(name, fd, m, front.view_of(), packets)? } catch {
+    try { read_movie(name, fd, m, front.view_of(), packets, modern)? } catch {
         mp4.Bad { why } => fail hand(why)
         _ => ?
     }
 }
 
-priv fn read_movie(name: str, fd: std.os.Fd, m: mp4.Movie, front: [u8], packets: bool) -> Report needs { std.sys.Fs } fails { mp4.Bad, Hand } {
+priv fn read_movie(name: str, fd: std.os.Fd, m: mp4.Movie, front: [u8], packets: bool, modern: bool) -> Report needs { std.sys.Fs } fails { mp4.Bad, Hand } {
     let d = m.head.view_of()
     if m.has_moofs || m.fragmented { fail hand("the input is written in fragments") }
     if m.incomplete || m.has_items { fail hand("the input is cut off or holds more than a film") }
@@ -666,6 +669,15 @@ priv fn read_movie(name: str, fd: std.os.Fd, m: mp4.Movie, front: [u8], packets:
     let n = std.bytes.load_u32_be(front, 0).to_u64()
     if front.len() < 16 || !std.bytes.eq(front[4..8], b"ftyp") || n > front.len() || n < 16 { fail hand("the input does not say of which kind it is") }
     let brand = clean(front[8..12])?
+    if modern {
+        match brand {
+            "qt  " | "isom" | "mp41" | "mp42" => {}
+            "M4A " => if m.tracks.len() != 1 || m.tracks[0].codec != "aac" {
+                fail hand("this layout needs a single AAC track in M4A")
+            }
+            _ => fail hand("this layout with another major brand")
+        }
+    }
     r.tags.push(("major_brand", brand.clone()))
     r.tags.push(("minor_version", "${std.bytes.load_u32_be(front, 12)}"))
     r.tags.push(("compatible_brands", clean(front[16..n])?))
@@ -732,7 +744,19 @@ priv fn read_movie(name: str, fd: std.os.Fd, m: mp4.Movie, front: [u8], packets:
             let end = std.bytes.find_byte(title, 0, title.len(), 0)
             if end > 0 { s.tags.push(("handler_name", clean(title[..end])?)) }
         }
-        if s.kind == .Video || s.kind == .Audio { s.tags.push(("vendor_id", short_name(d[e.at + 12..e.at + 16]))) }
+        if (!modern || brand == "qt  ") && (s.kind == .Video || s.kind == .Audio) {
+            s.tags.push(("vendor_id", short_name(d[e.at + 12..e.at + 16])))
+        }
+        if modern && s.codec == "aac" {
+            // Initial padding counts audio samples, not movie time units.
+            // Accept the common untrimmed track and one AAC-LC priming frame.
+            if t.timescale != s.rate { fail hand("AAC timing is not in samples") }
+            if l.edited {
+                let front_samples = l.start - (l.packets[0].pts + l.shift)
+                if front_samples != 0 && front_samples != 1024 { fail hand("the AAC edit is not one priming frame") }
+                s.padding = front_samples.to_u64()
+            }
+        }
         if s.kind == .Video {
             let long = std.num.min(d[e.at + 42].to_u64(), 31)
             if long > 0 && d[e.at + 43] != 0 { s.tags.push(("encoder", clean(d[e.at + 43..e.at + 43 + long])?)) }

@@ -244,7 +244,7 @@ pub struct Chain {
 pub fn Chain.new(w: u64, h: u64, pixel: [u64; 2]) -> Chain { Chain { w, h, pixel } }
 
 /// The new size of the filter scale. Sides below zero follow the other one, and the result is a multiple of that number.
-priv fn sides(w: str, h: str, iw: u64, ih: u64) -> (u64, u64) fails { Hand } {
+fn sides(w: str, h: str, iw: u64, ih: u64) -> (u64, u64) fails { Hand } {
     let (fw, fh) = (iw.to_f64(), ih.to_f64())
     let names: Vec<(str, f64)> = [("iw", fw), ("in_w", fw), ("ih", fh), ("in_h", fh), ("a", fw / fh)]
     let (x, y) = (std.f64.trunc(value_of(w, names)?), std.f64.trunc(value_of(h, names)?))
@@ -562,16 +562,25 @@ pub fn Easel.paint(mut e: Easel, c: Chain, w: u64, h: u64, mut px: Vec<u8>) fail
     }
 }
 
+@inline
+priv fn put_sample(from: [u8], i: u64, mut out: [u8], j: u64, wide: bool) {
+    if wide {
+        out[2 * j] = from[2 * i]
+        out[2 * j + 1] = from[2 * i + 1]
+    } else { out[j] = from[i] }
+}
+
 @overflow(wrap)
-priv fn turn_plane(from: [u8], aw: u64, ah: u64, s: Step, mut out: [u8], bw: u64, bh: u64) {
+fn turn_plane(from: [u8], aw: u64, ah: u64, s: Step, mut out: [u8], bw: u64, bh: u64, wide: bool = false) {
     if !s.swap {
         for y in 0..bh {
             let r = if s.down { bh - 1 - y } else { y }
             if !s.across {
-                let _ = std.slice.copy_bytes(mut out[y * bw..(y + 1) * bw], from[r * aw..(r + 1) * aw])
+                let row = bw * (if wide { 2 } else { 1 })
+                let _ = std.slice.copy_bytes(mut out[y * row..(y + 1) * row], from[r * row..(r + 1) * row])
                 continue
             }
-            for x in 0..bw { out[y * bw + x] = from[r * aw + bw - 1 - x] }
+            for x in 0..bw { put_sample(from, r * aw + bw - 1 - x, mut out, y * bw + x, wide) }
         }
         return
     }
@@ -584,7 +593,7 @@ priv fn turn_plane(from: [u8], aw: u64, ah: u64, s: Step, mut out: [u8], bw: u64
                 let c = if s.down { aw - 1 - y } else { y }
                 for x in x0..std.num.min(x0 + 16, bw) {
                     let r = if s.across { ah - 1 - x } else { x }
-                    out[y * bw + x] = from[r * aw + c]
+                    put_sample(from, r * aw + c, mut out, y * bw + x, wide)
                 }
             }
             x0 += 16

@@ -27,6 +27,8 @@ pub struct Looks {
     pub fields: bool = false
     /// The stream says where the samples of colour lie between those of light.
     pub placed: bool = false
+    /// H.264 and HEVC VUI chroma_sample_loc_type_top_field. For 4:2:0 the default is left (0).
+    pub chroma_location: u64 = 0
 }
 
 /// Stands for the order of the fields in a text until the first picture is there: see [[Pulse.speak]].
@@ -105,7 +107,7 @@ priv fn Looks.read_usage(mut l: Looks, mut b: Bits) {
         }
     }
     if b.is_one() {
-        let _ = b.ue()
+        l.chroma_location = b.ue()
         let _ = b.ue()
         l.placed = true
     }

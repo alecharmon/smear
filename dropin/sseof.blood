@@ -1,0 +1,25 @@
+namespace dropin
+
+/// Resolve an input -sseof on the same clock as -ss. Use the input's presentation
+/// duration (all tracks, after edits), not the number of decoded AAC samples:
+/// the first packet can be priming and the last can have padding.
+fn seek_from_end(value: str, duration: Option<u64>) -> u64 fails { Hand } {
+    let .Some(end) = duration else { fail hand("-sseof needs a known duration") }
+    if !value.starts_with("-") || value.contains("+") { fail hand("-sseof needs a negative time") }
+    let back = micros_of(value[1..])?
+    if back == 0 { fail hand("-sseof needs a negative time") }
+    if back > end { fail hand("-sseof seeks before the beginning of the input") }
+    end - back
+}
+
+test "negative input offsets count back from the presentation end in microseconds" {
+    let end = Option<u64>.Some(3_723_500_001)
+    assert seek_from_end("-01:02:03.5", end)? == 1
+    assert seek_from_end("-00:01.25", end)? == 3_722_250_001
+    assert seek_from_end("-3723.5000019", end)? == 0
+    assert seek_from_end("-1ms", end)? == 3_723_499_001
+    assert (try seek_from_end("-1", .None)).is_err()
+    for bad in ["", "-", "1", "+1", "0", "-0", "-0.0000009", "-3723.500002", "-1e3", "--1", "-.1", "-1:60", "-60:00", "-000:01", "-0:0:1:0", "-00:00:+1", "-1..2", "-1:"] {
+        assert (try seek_from_end(bad, end)).is_err()
+    }
+}

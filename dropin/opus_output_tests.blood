@@ -24,3 +24,44 @@ test "native 96k Opus settings apply only to stereo 48 kHz 16-bit WAV" {
     ask(.Ours, "opus write")?
     assert (try ask(.Best, "opus write")).is_err()
 }
+
+test "copy WebM Opus on a rounded or exact clock, then copy the Ogg pages" {
+    provide { std.sys.MemFs, std.sys.SystemStdio } {
+        // A DASH-style WebM without a segment size or duration. 312 samples
+        // of pre-skip, negative header gain and just one sample of end trim.
+        let setup = b"OpusHead\x01\x01\x38\x01\x80\xBB\0\0\0\xFF\0"
+        let entry = std.bytes.Bytes.new()
+        mkv.put_number(mut entry, 0xD7, 1)
+        mkv.put_number(mut entry, 0x83, 2)
+        mkv.put_data(mut entry, 0x86, b"A_OPUS")
+        mkv.put_data(mut entry, 0x63A2, setup)
+        mkv.put_number(mut entry, 0x56AA, 6_500_000)
+        let sound = std.bytes.Bytes.new()
+        mkv.put_real(mut sound, 0xB5, 48000.0)
+        mkv.put_data(mut entry, 0xE1, sound)
+        let tracks = std.bytes.Bytes.new()
+        mkv.put_data(mut tracks, 0xAE, entry)
+        let p = Pulse { m: Manner { info: false }, begun: 0, last: 0 }
+        for time in [20u64, 21, 40] {
+            let marks = mkv.WebmMarks {}
+            let web = mkv.Cluster { out: mkv.webm_head(tracks, "test", false, mut marks) }
+            web.pack(0)
+            web.add(1, 0, true, b"\xF8\xFF\xFE", 0)
+            web.add(1, time, true, b"\xF8\xFF\xFE", 20_833)
+            web.seal()?
+            std.sys.Fs.write("in.webm", web.out.into_vec())?
+            let c = Command.read(["-i", "in.webm", "-vn", "-acodec", "copy", "out.opus"])?
+            let r = try opus_copy_job(mut c, "out.opus", p)
+            if time == 40 {
+                assert r.is_err()
+                continue
+            }
+            assert r?.until == .Some(1607 * 1000 / 48)
+            let d = std.sys.Fs.read("out.opus")?
+            assert d.view_range(28, 47) == setup
+            let again = Command.read(["-i", "out.opus", "-c:a", "copy", "again.opus"])?
+            assert opus_copy_job(mut again, "again.opus", p)?.audio == 6
+            assert std.sys.Fs.read("again.opus")? == d
+        }
+    }
+}

@@ -611,14 +611,26 @@ pub fn read_program(d: [u8], base: u64, mut r: Reader) -> u64 {
 /// Reads a packet at d[at..at + size] into the sheets of its channels. "number" is the number of the packet: its noise
 /// depends on nothing else.
 pub fn read_packet(d: [u8], at: u64, size: u64, number: u64, t: Reading, g: Grid, channels: u64, mut s: Pair) -> Wrong {
+    if channels != 1 && channels != 2 { return .Channels }
     let r = Reader { at: at * 8, end: (at + size) * 8, wrong: .Nothing }
-    let found = false
     let seed = (number % 4294967291).to_u32()
     let _ = dice(mut seed)
+    let wrong = read_element(d, at, mut r, t, g, channels, channels - 1, 0, mut seed, mut s)
+    if wrong != .Nothing { return wrong }
+    read_element(d, at, mut r, t, g, channels, 7, 0, mut seed, mut s)
+}
+
+/// Skip fill, data and repeated configuration up to the next expected element (7 for the end).
+/// Channel configuration 6 also requires the usual instance tags to distinguish the two pairs.
+fn read_element(d: [u8], at: u64, mut r: Reader, t: Reading, g: Grid, channels: u64, expected: u64, tag: u64, mut seed: u32, mut s: Pair) -> Wrong {
     loop {
         if r.at + 3 > r.end { return if r.wrong == .Nothing { .Damaged } else { r.wrong } }
         let id = take(d, mut r, 3)
-        if id == 7 { break }
+        if id == 7 {
+            if expected != 7 { return .Channels }
+            if channels == 6 && r.end - r.at >= 8 { return .Damaged }
+            return .Nothing
+        }
         if id == 6 {
             let n = take(d, mut r, 4)
             if n == 15 { n = 14 + take(d, mut r, 8) }
@@ -632,11 +644,12 @@ pub fn read_packet(d: [u8], at: u64, size: u64, number: u64, t: Reading, g: Grid
             if n == 255 { n += take(d, mut r, 8) }
             if align == 1 { r.at = at * 8 + (r.at - at * 8 + 7) / 8 * 8 }
             r.at += 8 * n
-        } else if id < 2 {
-            let _ = take(d, mut r, 4)
-            if found || channels != id + 1 { return .Channels }
-            found = true
-            if id == 0 {
+        } else if id < 2 || id == 3 {
+            if id == 3 && channels != 6 { return .Element }
+            if id != expected { return .Channels }
+            let instance = take(d, mut r, 4)
+            if channels == 6 && instance != tag { return .Channels }
+            if id != 1 {
                 read_channel(d, t, mut r, g, false, mut s.a)
                 if r.wrong != .Nothing { return r.wrong }
                 lone_noise(t, g, mut s.a, mut seed)
@@ -664,13 +677,13 @@ pub fn read_packet(d: [u8], at: u64, size: u64, number: u64, t: Reading, g: Grid
                 shape_lines(mut s.a)
                 shape_lines(mut s.b)
             }
+            return if r.at > r.end { .Damaged } else { .Nothing }
         } else if id == 5 {
             // It only repeats what the file said.
             if read_program(d, at, mut r) != channels { return .Channels }
         } else {
-            return .Element
+            return if channels == 6 { .Channels } else { .Element }
         }
         if r.at > r.end { return .Damaged }
     }
-    if found { .Nothing } else { .Channels }
 }

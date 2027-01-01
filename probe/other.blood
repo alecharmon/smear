@@ -4,8 +4,8 @@ namespace probe
 /// The same text as in the program of `dropin/`, so that neither takes a copy of the other for ffprobe.
 priv const MARK: str = "smear-dropin-41c7a2"
 
-/// Programs larger than this are not searched.
-priv const LARGEST: u64 = 40_000_000
+/// Bound the search, allowing for large statically linked ffprobe builds.
+priv const LARGEST: u64 = 256 * 1024 * 1024
 
 @derive(Copy, Eq)
 pub enum Wish { Best, Ours, Theirs }
@@ -28,52 +28,172 @@ pub fn Setting.read() -> Setting needs { std.sys.Env } {
     s
 }
 
-/// Whether one of the texts stands in the file. A file that cannot be read or is very large has none.
-priv fn holds(path: str, texts: Vec<str>) -> Vec<bool> needs { std.sys.Fs } {
-    let none = [false for _ in texts]
-    let there = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return none }
-    if there.len > LARGEST { return none }
-    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { _ => return none }
-    let d = map.view_of()
-    let found = [std.bytes.find(d, 0, d.len(), std.bytes.of_str(t).view_of()) < d.len() for t in texts]
-    std.ReadMap.close(move map) ?? ()
-    found
+@derive(Copy, Eq)
+pub enum Layout { Unknown, Six, Nine, NineOne, Selected }
+
+/// Filter candidate positions by two bytes at a time. Still compare the
+/// whole string before accepting a match, including across block boundaries.
+fn first_marker(d: [u8], word: [u8]) -> u64 {
+    if word.len() < 2 || d.len() < word.len() { return std.bytes.find(d, 0, d.len(), word) }
+    let last = d.len() - word.len()
+    let a = std.simd.u8x32.splat(word[0])
+    let b = std.simd.u8x32.splat(word[1])
+    let zero = std.simd.u8x32.splat(0)
+    let at: u64 = 0
+    while at + 31 <= last {
+        let x = std.simd.u8x32.load(d, at) ^ a
+        let y = std.simd.u8x32.load(d, at + 1) ^ b
+        if ((x | y) == zero).bitmask() != 0 {
+            let block = d[at..at + 31 + word.len()]
+            let i = std.bytes.find(block, 0, block.len(), word)
+            if i < block.len() { return at + i }
+        }
+        at += 32
+    }
+    std.bytes.find(d, at, d.len(), word)
 }
 
-/// Whether an ffprobe is version 6.1: it asks for the library with the number of 6.x, and the text with its version stands in it.
-fn is_six(path: str) -> bool needs { std.sys.Fs } {
-    let f = holds(path, ["libavformat.so.60", " version 6.1"])
-    f[0] && f[1]
+/// A large Linux static build can have tens of MB of instructions before
+/// the ffprobe strings. Try the first separate read-only load segment on
+/// little-endian ELF64. This is only a hint, never a reason to reject a file.
+fn elf_constants(d: [u8]) -> [u8] {
+    if d.len() < 64 || !std.bytes.eq(d[..7], b"\x7FELF\x02\x01\x01") { return d[..0] }
+    let table = std.bytes.load_u64_le(d, 32)
+    let count = std.bytes.load_u16_le(d, 56).to_u64()
+    if std.bytes.load_u16_le(d, 54) != 56 || table > d.len() || count > (d.len() - table) / 56 { return d[..0] }
+    for i in 0..count {
+        let h = table + i * 56
+        // PT_LOAD, PF_R only. Skip the segment containing the file header.
+        if std.bytes.load_u32_le(d, h) != 1 || std.bytes.load_u32_le(d, h + 4) != 4 { continue }
+        let at = std.bytes.load_u64_le(d, h + 8)
+        let size = std.bytes.load_u64_le(d, h + 32)
+        if at != 0 && at < d.len() && size <= d.len() - at { return d[at..at + size] }
+    }
+    d[..0]
 }
 
-/// Whether the file at `path` is this program, or a script that calls it. Calling that would never end.
-priv fn is_own(path: str, own: Option<std.sys.Stat>) -> bool needs { std.sys.Fs } {
-    let there = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return false }
-    if own is .Some(o) { if o.inode == there.inode && o.inode_hi == there.inode_hi && o.dev == there.dev { return true } }
-    let f = holds(path, ["#!", MARK])
-    if f[1] { return true }
-    if there.len < 100_000 && f[0] {
-        let b = std.sys.Fs.read(path) catch { _ => return false }
-        return b.len() > 2 && b[0] == '#' && b[1] == '!' && std.bytes.find(b, 0, b.len(), "smear") < b.len()
+fn layout_of(d: [u8]) -> Layout {
+    if d.len() < 4 { return .Unknown }
+    let elf = std.bytes.eq(d[..4], b"\x7FELF")
+    let mach = std.bytes.eq(d[..4], b"\xCF\xFA\xED\xFE")
+    if !elf && !mach { return .Unknown }
+    if elf && first_marker(d, b"libavformat.so.60\x00") < d.len() {
+        let i = first_marker(d, b" version 6.1")
+        if i < d.len() && (i + 12 == d.len() || d[i + 12] < '0' || d[i + 12] > '9') { return .Six }
+    }
+
+    // Require a modern section name even for the limited field set.
+    let marker = first_marker(d, b"stream_groups\x00")
+    if marker == d.len() { return .Unknown }
+    let lib = if mach { "libavformat.63.dylib" } else { "libavformat.so.63" }
+    // In a static build the option and section names usually lie together,
+    // after many megabytes of code. Try them first, then handle distant names.
+    let span: u64 = 1024 * 1024
+    if d.len() > 2 * span {
+        let near = d[marker.saturating_sub(span)..std.num.min(marker + span, d.len())]
+        let found = nine_layout(near, lib)
+        if found != .Unknown { return found }
+    }
+    let found = nine_layout(d, lib)
+    if found != .Unknown { return found }
+    // Look for ffprobe-specific options and entries, not a version in the
+    // filename. This is only enough evidence for a few selected fields.
+    for name in ["show_entries\x00", "show_streams\x00", "show_program_version\x00", "codec_name\x00"] {
+        if first_marker(d, name) == d.len() { return .Unknown }
+    }
+    .Selected
+}
+
+priv fn nine_layout(d: [u8], lib: str) -> Layout {
+    if first_marker(d, b"mime_codec_string\x00") == d.len() { return .Unknown }
+    // Shared builds name libavformat; static builds contain the FFmpeg
+    // banner instead. Match the complete version: 9.1.4 and 9.1.6 can
+    // also be channel layout names, not ffprobe versions.
+    let shared = first_marker(d, lib) < d.len()
+    if first_marker(d, b"seek_preroll\x00") < d.len() &&
+       ((shared && (first_marker(d, b"\x009.1\x00") < d.len() || first_marker(d, b"\x009.1.0\x00") < d.len())) ||
+        first_marker(d, b"FFmpeg version 9.1\x00") < d.len() || first_marker(d, b"FFmpeg version 9.1.0\x00") < d.len()) {
+        return .NineOne
+    }
+    if (shared || first_marker(d, b"FFmpeg version 9.0.") < d.len()) && release_9_0(d) { return .Nine }
+    .Unknown
+}
+
+priv fn release_9_0(d: [u8]) -> bool {
+    // The program version is a separate string in these builds. Require
+    // an entire 9.0.x release number, not a prefix or a library version.
+    let at: u64 = 0
+    while at < d.len() {
+        let rest = d[at..]
+        let i = first_marker(rest, b"\x009.0.")
+        if i == rest.len() { return false }
+        at += i + 5
+        let end = at
+        while end < d.len() && d[end] >= '0' && d[end] <= '9' { end += 1 }
+        if end > at && end < d.len() && d[end] == 0 {
+            return true
+        }
     }
     false
 }
 
-priv fn can_run(path: str) -> bool needs { std.sys.Fs } {
-    let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return false }
-    s.kind == .File && s.mode.to_u32() & 0o111 != 0
+fn own_program(b: [u8]) -> bool {
+    if first_marker(b, MARK) < b.len() { return true }
+    b.len() > 2 && b.len() < 100_000 && b[0] == '#' && b[1] == '!' &&
+        std.bytes.find(b, 0, b.len(), "smear") < b.len()
 }
 
-/// The ffprobe to use: the one that is named, else the first in the path that is not this program.
-pub fn find_other(s: Setting) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+@derive(Copy, Eq)
+enum Lookup { ReadLayout, Execute }
+
+/// None means to skip a copy of Smear. A usable program can have an
+/// unknown layout, in which case it must answer the query itself.
+fn inspect(d: [u8], purpose: Lookup) -> Option<Layout> {
+    if purpose == .ReadLayout && d.len() > 2 * 1024 * 1024 {
+        let data = elf_constants(d)
+        if first_marker(data, b"stream_groups\x00") < data.len() && !own_program(data) {
+            let found = nine_layout(data, "libavformat.so.63")
+            if found != .Unknown { return .Some(found) }
+        }
+    }
+    // Before handing off, search the entire mapping for copies of Smear.
+    if own_program(d) { return .None }
+    .Some(if purpose == .ReadLayout { layout_of(d) } else { .Unknown })
+}
+
+priv fn candidate(path: str, own: Option<std.sys.Stat>, purpose: Lookup) -> Option<Layout> needs { std.sys.Fs } {
+    let name = std.path.OsPath.from_str(path)
+    let s = std.sys.Fs.stat_follow_os(name) catch { _ => return .None }
+    if s.kind != .File || s.mode.to_u32() & 0o111 == 0 { return .None }
+    if own is .Some(o) {
+        if o.inode == s.inode && o.inode_hi == s.inode_hi && o.dev == s.dev { return .None }
+    }
+    if s.len > LARGEST { return .Some(.Unknown) }
+    let map = std.sys.Fs.mmap_ro_os(name) catch { _ => return .Some(.Unknown) }
+    let result = inspect(map.view_of(), purpose)
+    std.ReadMap.close(move map) ?? ()
+    result
+}
+
+/// Match the named program or the first usable ffprobe on PATH. Never
+/// execute it to decide which output layout to use.
+fn locate(s: Setting, purpose: Lookup) -> Option<(str, Layout)> needs { std.sys.Env, std.sys.Fs } {
     let own: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("/proc/self/exe"))?) } catch { std.sys.IoError { .. } => .None }
-    if s.named != "" { return if can_run(s.named) && !is_own(s.named, own) { .Some(s.named.clone()) } else { .None } }
+    if s.named != "" {
+        let .Some(layout) = candidate(s.named, own, purpose) else { return .None }
+        return .Some((s.named.clone(), layout))
+    }
     let path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
     for folder in path.split(":") {
         let name = if folder == "" { "./ffprobe" } else { "$folder/ffprobe" }
-        if can_run(name) && !is_own(name, own) { return .Some(move name) }
+        if candidate(name, own, purpose) is .Some(layout) { return .Some((move name, layout)) }
     }
     .None
+}
+
+pub fn find_other(s: Setting) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some((name, _)) = locate(s, .Execute) else { return .None }
+    .Some(move name)
 }
 
 /// Lets ffprobe do the job. Only comes back when there is none, with the exit status for that: 127, as a shell has it.

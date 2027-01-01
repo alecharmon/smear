@@ -1,0 +1,117 @@
+/// ffprobe 9.0 changes both nested sections and scalar entries. Keep the
+/// supported commands and track types explicit so other jobs can be handed
+/// over before anything has been written.
+namespace probe
+
+/// The 9.0 writer is also suitable for a subset of entries on builds that
+/// have stream groups. Check the entire request before selecting that writer.
+fn Ask.use_layout(mut a: Ask, layout: Layout) fails { Hand } {
+    match layout {
+        .Unknown => fail hand("cannot match the installed ffprobe output layout")
+        .Six => return
+        .Selected => {
+            a.wants.selected_fields()?
+            // JSON exposes even empty sections, which changed in 9.1.
+            if a.style.form == .Json && a.wants.streams() {
+                fail hand("the JSON stream layout needs the installed ffprobe")
+            }
+            // Named CSV rows with no fields can end in either "stream"
+            // or "stream,". Require a value common to sound and pictures.
+            let s = a.wants.stream
+            if a.style.form == .Csv && !a.style.open && s.on &&
+               !s.has("index") && !s.has("codec_type") && !s.has("codec_name") {
+                fail hand("empty CSV stream rows need the installed ffprobe")
+            }
+        }
+        .Nine | .NineOne => {}
+    }
+    a.for_modern()?
+    a.wants.layout = layout
+}
+
+priv fn Wants.selected_fields(w: Wants) fails { Hand } {
+    if (!w.stream.on && !w.format.on) || w.stream.all || w.format.all ||
+        w.stream_tags.on || w.format_tags.on || w.stream_side.on || w.disposition.on ||
+        w.packets() || w.chapters() {
+        fail hand("only selected stream and format fields are known for this ffprobe")
+    }
+    for key in w.format.names {
+        match key {
+            "duration" | "size" | "bit_rate" | "format_name" | "nb_streams" => {}
+            _ => fail hand("the format field $key needs the installed ffprobe")
+        }
+    }
+    for key in w.stream.names {
+        match key {
+            "index" | "codec_name" | "codec_type" | "width" | "height" | "pix_fmt" |
+            "sample_rate" | "channels" | "channel_layout" | "r_frame_rate" |
+            "avg_frame_rate" | "time_base" | "nb_frames" => {}
+            _ => fail hand("the stream field $key needs the installed ffprobe")
+        }
+    }
+}
+
+priv fn Ask.for_modern(a: Ask) fails { Hand } {
+    if a.info || a.warnings { fail hand("the ffprobe banner or diagnostics are wanted") }
+    if a.style.form != .Json && a.style.form != .Csv && a.style.form != .Default {
+        fail hand("this ffprobe output form is not supported")
+    }
+    if a.look.unit || a.look.prefix || a.look.binary || a.look.clock || a.count {
+        fail hand("special formatting or packet counting is wanted")
+    }
+    let w = a.wants
+    if w.chapters() || w.programs {
+        fail hand("chapter or program output is wanted")
+    }
+    if w.packets() {
+        if w.streams() || w.formats() || w.packet_side.on || w.packet.all {
+            fail hand("ffprobe packet listings need selected fields only")
+        }
+        for key in w.packet.names {
+            match key {
+                "stream_index" | "codec_type" | "pts" | "pts_time" | "dts" | "dts_time" |
+                "duration" | "duration_time" | "size" | "pos" => {}
+                _ => fail hand("the ffprobe packet field $key is not supported")
+            }
+        }
+    }
+}
+
+/// The MOV reader has already checked the sample description, the AVC
+/// configuration record or the AAC-LC AudioSpecificConfig.
+fn Stream.mime_nine(s: Stream) -> str fails { Hand } {
+    let tag = short_name(s.tag)
+    if s.kind == .Video && s.codec == "h264" && tag == "avc1" && s.avc_code != 0 {
+        return "avc1.${hex(s.avc_code, 6, false)}"
+    }
+    if s.kind == .Audio && s.codec == "aac" && tag == "mp4a" && s.profile == "LC" {
+        return "mp4a.40.2"
+    }
+    fail hand("this layout needs ordinary AVC or AAC-LC tracks")
+}
+
+fn Report.for_modern(r: Report, w: Wants, picked: Vec<u64>) fails { Hand } {
+    if r.format != "mov,mp4,m4a,3gp,3g2,mj2" || !r.chapters.is_empty() ||
+        r.odd_chapters != "" || r.vague_start || r.streams.is_empty() {
+        fail hand("the container needs the installed ffprobe")
+    }
+    let (sound, video) = (false, false)
+    for s in r.streams {
+        if s.closed != "" || s.vague != "" || s.cover || !s.known.is_empty() || !s.sides.is_empty() {
+            fail hand("this track needs the installed ffprobe")
+        }
+        let _ = s.mime_nine()?
+        if s.kind == .Video {
+            if video || s.looks.samples != "yuv420p" || s.looks.fields || !s.whole || s.uneven {
+                fail hand("this layout needs one progressive 4:2:0 track at a fixed rate")
+            }
+            video = true
+        } else {
+            if sound || s.channels < 1 || s.channels > 2 { fail hand("this layout needs one mono or stereo track") }
+            sound = true
+        }
+    }
+    if w.packets() && (picked.len() != 1 || r.streams[picked[0]].kind != .Video) {
+        fail hand("ffprobe packet queries need one video track")
+    }
+}

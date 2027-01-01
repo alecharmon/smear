@@ -45,9 +45,11 @@ priv fn Canvas.new(h: Header, whole: bool) -> Canvas {
 }
 
 /// Reads the header and gets ready. With `planes` everything is read at once.
-pub fn Picture.open(d: [u8], planes: bool) -> Picture fails { Bad } {
+/// With `plain`, require a single complete picture without profiles or other metadata.
+pub fn Picture.open(d: [u8], planes: bool, plain: bool = false) -> Picture fails { Bad } {
     if d.len() < 2 || d[0] != 255 || d[1] != 0xD8 { fail Bad { why: "this is not a JPEG file" } }
     let s = State.new()
+    s.plain = plain
     let at: u64 = 2
     let .Some(scan) = s.next_scan(d, mut at)? else { fail Bad { why: "the file has no picture in it" } }
     let h = match s.header { .Some(x) => x.clone(), .None => fail Bad { why: "the file has no picture in it" } }
@@ -57,7 +59,7 @@ pub fn Picture.open(d: [u8], planes: bool) -> Picture fails { Bad } {
     for (k, _, _) in scan.parts { blocks += h.parts[k].w * h.parts[k].h / 64 }
     if d.len() * 8 < blocks { fail Bad { why: "the file is too short for a picture of ${h.w}x${h.h}" } }
     let data = scan.at
-    let whole = !h.progressive && (planes || scan.parts.len() < h.parts.len())
+    let whole = !h.progressive && (planes || plain || scan.parts.len() < h.parts.len())
     let r = Reader.new()
     let c = Canvas.new(h, whole)
     let kept: Option<Kept> = .None
@@ -113,7 +115,10 @@ priv fn all_sequential(d: [u8], h: Header, mut s: State, move scan: Scan, place:
             read_row(d, s, mut r, 0, across, planes, mut left, mut marker, mut c.bytes)?
         }
         let missing = for k in 0..h.parts.len() { if !seen[k] { break true } } else { false }
-        if !missing { return }
+        if !missing {
+            if s.plain && d[r.bits.skip(d)..] != b"\xff\xd9" { fail Bad { why: "expected the end of one JPEG picture" } }
+            return
+        }
         at = r.bits.skip(d)
         let .Some(next) = s.next_scan(d, mut at)? else { fail Bad { why: "a component is missing" } }
         now = move next

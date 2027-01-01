@@ -158,6 +158,33 @@ test "what is not AAC-LC with one or two channels is refused" {
     }
 }
 
+test "the 5.1 WAV path needs both pairs and a final LFE, not just six channels" {
+    assert read_settings(b"\x11\xb0", true)? == (3, 6)
+    for settings in [b"\x11\xa8", b"\x11\xb8", b"\x11\xb1"] {
+        let result = try read_settings(settings, true)
+        assert result is .Err(_)
+    }
+    let k = Desk { t: Reading.new(), g: Grid.new(3), turns: Turns.new() }
+    let w = Player.new(6)
+    // ISO/IEC 14496-3, raw_data_block: silent long windows with max_sfb = 0.
+    for (back, last, expected) in [(1u64, 3u64, Wrong.Nothing), (0, 3, .Channels), (1, 0, .Channels), (1, 7, .Channels)] {
+        let b = Bits.new()
+        for (id, tag) in [(0u64, 0u64), (1, 0), (1, back), (last, 0)] {
+            if id == 7 { break }
+            b.put(id, 3)
+            b.put(tag, 4)
+            if id == 1 { b.put(0, 1); b.put(0, 22) }
+            b.put(0, 22)
+        }
+        b.put(7, 3)
+        b.close()
+        w.raw.clear()
+        w.raw.push_bytes(b.out)
+        w.raw.resize(b.out.len() + SLACK, 0)
+        assert play_packet(k, 6, 0, b.out.len(), 0, true, mut w) == expected
+    }
+}
+
 test "the text of iTunSMPB is read, or not at all" {
     let good = read_gapless(b" 00000000 00000800 000003A7 00000000000D7859 00000000 00000000") ?? Gapless { delay: 0, padding: 0, length: 0 }
     assert good == Gapless { delay: 2048, padding: 935, length: 882777 }

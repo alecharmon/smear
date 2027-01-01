@@ -86,7 +86,7 @@ pub fn plain_job(mut c: Command, w: Wish, format: str, place: str, mut what: str
     let s = film.sheet
     let own = if s.depth > 8 { if s.tall { "yuv422p10le" } else { "yuv420p10le" } } else if film.looks.samples.starts_with("yuvj") { if s.tall { "yuvj422p" } else { "yuvj420p" } } else if s.tall { "yuv422p" } else { "yuv420p" }
     let form = asked ?? own
-    let (x, y) = f.size_for(s.w, s.h)
+    let (x, y) = f.size_for(s.w, s.h)?
     let to = Finish { paper: .Plain, w: x, h: y, filter: f.filter, framed }
     if form != own {
         let .Some(k) = Pixels.named(form) else { fail hand("-pix_fmt $form out of $own") }

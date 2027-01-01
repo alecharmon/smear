@@ -113,6 +113,47 @@ priv fn against_truth(mut d: Dice, f: Format, a: (u64, u64), b: (u64, u64), kind
     (worst, sum, ideal)
 }
 
+test "horizontal sums match scalar products through every vector tail" {
+    let d = Dice { v: 18 }
+    // Bicubic spans four times the ratio. Keep the output odd and the ratio off the streams path.
+    let to = 33u64
+    for n in 7..=33 {
+        let from = (n * to - 5) / 4
+        for (bits, gap) in [(8u64, 1u64), (8, 3), (10, 1), (16, 1)] {
+            if bits == 8 && gap == 1 && n < 9 { continue } // Picks
+            let axis = Axis.new(from, to, from, to, 0.5, .Bicubic)?
+            let a = Across.new(move axis, gap, bits)?
+            assert a.way is .Sums
+            assert a.axis.taps == n
+            let src: Vec<u8> = []
+            let samples: Vec<i64> = []
+            for _ in 0..from * gap {
+                let v = d.next(1u64 << bits)
+                src.push(v.to_u8())
+                if bits > 8 { src.push((v >> 8).to_u8()) }
+                samples.push((v << (16 - bits)).to_i64() - 32768)
+            }
+            let strip = a.strip()
+            // The spare bytes past the last sample need not be zero.
+            for i in 0..strip.streams.len() { strip.streams[i] = 91 }
+            let out: Vec<u8> = Vec.filled(a.row_bytes() + 3, 0)
+            a.row(src, mut strip, mut out, 3)
+            for g in 0..gap {
+                for j in 0..to {
+                    let sum: i64 = 0
+                    for k in 0..n {
+                        let x = std.num.clamp(a.axis.start[j] + k.to_i64(), 0, from.to_i64() - 1).to_u64()
+                        sum += samples[x * gap + g] * a.axis.weight[j * n + k].to_i64()
+                    }
+                    let want = (sum + 32768) >> 16
+                    let at = 3 + g * a.broad + j * 2
+                    assert out[at] == want.to_u8() && out[at + 1] == (want >> 8).to_u8()
+                }
+            }
+        }
+    }
+}
+
 test "every way and format is close to the exact filter" {
     let d = Dice { v: 5 }
     let sizes: [((u64, u64), (u64, u64)); 12] = [
@@ -181,6 +222,15 @@ test "the same size gives the same picture" {
             assert dst == src
         }
     }
+}
+
+test "left chroma to centred pairs moves a quarter sample even at the same width" {
+    let s = Scaler.new(.Gray10le, (4, 1), (4, 1), .Bilinear, .Centre, true)?
+    let desk = s.desk()
+    let dst = Vec.zeroed_u8(s.bytes_out())
+    // 0, 256, 512, 768; the rightmost sample repeats past the edge.
+    s.picture([0u8, 0, 0, 1, 0, 2, 0, 3], mut dst, mut desk)?
+    assert dst.view_of() == [64u8, 0, 64, 1, 64, 2, 0, 3]
 }
 
 test "bands and pieces give the same bytes as the whole plane" {

@@ -3,6 +3,25 @@
 [Install smear](../README.md#install) and choose an output path that doesn’t
 already exist. The examples assume an MP4 input with H.264 video and AAC audio.
 
+## Extract audio for speech or editing
+
+```sh
+smear -i recording.webm -vn -ac 1 -ar 16000 speech.wav
+smear -i meeting.mp4 -map 0:a:1 -ac 1 -ar 16000 microphone.wav
+smear -i surround.m4a -ac 2 stereo.wav
+smear -sseof -5 -i input.mp4 -vn tail.wav
+smear -sseof -1 -i input.mp4 -frames:v 1 near-end.png
+```
+
+`0:a:1` selects the second audio stream of the first input. Check its
+language and title with [smear-probe](ffprobe.md). For MP4 or M4A with 5.1
+AAC-LC, request one or two channels for a 16-bit WAV downmix.
+
+Put `-sseof` before `-i` to count back from the presentation end. The final
+example takes the frame one second before the end. Whole-track WAV
+extraction also supports AAC in MKV and MPEG-TS, and Opus in MKV and WebM.
+Seeking in these containers goes to FFmpeg.
+
 ## Trim a clip
 
 ```sh
@@ -24,6 +43,24 @@ smear -i input.mp4 -i soundtrack.m4a -map 0:v -map 1:a -c copy paired.mp4
 Use [smear-probe](ffprobe.md) to identify the input streams. When copying,
 make sure the output container supports the codecs you select.
 
+## Encode numbered pictures
+
+```sh
+smear -framerate 25 -i 'frame%04d.png' -c:v libx264 -pix_fmt yuv420p -crf 23 -movflags +faststart movie.mp4
+smear -r 25 -i 'photo%03d.jpg' -c:v libx264 -pix_fmt yuv420p timelapse.mp4
+smear -framerate 25 -i 'frame%04d.png' -i narration.wav -c:v libx264 -pix_fmt yuv420p -c:a aac -b:a 64k narrated.mp4
+```
+
+Keep the numbering continuous and the dimensions and pixel format the same
+throughout the sequence. H.264 in this format drops the alpha channel of
+RGBA PNG files. Use `-start_number` before `-i` to choose the first picture.
+An output `-r` that changes the frame rate goes to FFmpeg.
+
+The narration example uses mono PCM at 44.1 or 48 kHz. The two tracks keep
+their own lengths. For stereo, use `-b:a 128k` or `-b:a 192k`. Smear leaves
+`-shortest`, resampling and the default mono AAC bitrate to FFmpeg when
+available. Use `SMEAR_SAY=1` to check which program ran.
+
 ## Save an image or resize a video
 
 ```sh
@@ -32,6 +69,21 @@ smear -i input.mp4 -vf scale=-2:480 -c:v libx264 -crf 28 -c:a copy small.mp4
 ```
 
 `-2` lets the scaler choose an even width that preserves the aspect ratio.
+
+Smear applies a phone clip’s quarter-turn rotation before evaluating the
+scale expression. To save a half-size frame or transform a single RGB PNG,
+use one filter per command.
+
+```sh
+smear -ss 1 -i phone.mp4 -frames:v 1 -vf 'scale=iw/2:-1' half.png
+smear -i frame.png -vf crop=300:200:10:20 cropped.png
+smear -i frame.png -vf transpose=1 turned.png
+smear -i frame.png -vf hflip mirrored.png
+smear -i frame.png -vf pad=800:600:20:20:white bordered.png
+```
+
+The crop and pad examples assume a 640×360 input. Plain grayscale and
+4:4:4 JPEG files can also be converted to PNG, with optional scaling.
 
 ## Convert audio
 

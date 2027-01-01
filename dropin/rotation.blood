@@ -1,0 +1,63 @@
+/// Display matrices in MP4 and MOV (ISO/IEC 14496-12, movie and track headers).
+namespace dropin
+
+@derive(Copy, Eq)
+enum Rotation { Upright, Clock, Half, Counter }
+
+/// Reports describe the angle alone. When decoding we also check placement.
+@derive(Copy, Eq)
+enum MatrixUse { Movie, Track, Report }
+
+/// Only exact quarter turns. A phone may also move the rotated rectangle
+/// back to the origin. That changes its placement, not its samples.
+fn rotation_of(m: mp4.Movie, head: mp4.Span, use: MatrixUse) -> Rotation fails { mp4.Bad, Hand } {
+    let version = mp4.get8(m.head, head, 0)?
+    let odd = hand("the picture is turned in a rare way")
+    if version > 1 { fail odd }
+    let at = (if use == .Movie { 36u64 } else { 40 }) + 12 * version
+    let x: Vec<u64> = [mp4.get32(m.head, head, at + 4 * i)? for i in 0..9u64]
+    let (one, less): (u64, u64) = (0x10000, 0xFFFF0000)
+    if x[2] != 0 || x[5] != 0 || x[8] != 0x4000_0000 { fail odd }
+    let r: Rotation = if x[0] == one && x[1] == 0 && x[3] == 0 && x[4] == one { .Upright }
+        else if x[0] == 0 && x[1] == one && x[3] == less && x[4] == 0 { .Clock }
+        else if x[0] == 0 && x[1] == less && x[3] == one && x[4] == 0 { .Counter }
+        else if x[0] == less && x[1] == 0 && x[3] == 0 && x[4] == less { .Half }
+        else { fail odd }
+    if use != .Report && (x[6] != 0 || x[7] != 0) {
+        if use == .Movie { fail odd }
+        let (w, h) = (mp4.get32(m.head, head, at + 36)?, mp4.get32(m.head, head, at + 40)?)
+        let origin = match r { .Clock => (h, 0u64), .Counter => (0u64, w), .Half => (w, h), .Upright => fail odd }
+        if (x[6], x[7]) != origin { fail odd }
+    }
+    r
+}
+
+priv fn Rotation.step(r: Rotation, s: Sheet) -> Step {
+    match r {
+        .Clock => Step { deed: .Turn, w: s.h, h: s.w, swap: true, across: true },
+        .Counter => Step { deed: .Turn, w: s.h, h: s.w, swap: true, down: true },
+        .Half => Step { deed: .Turn, w: s.w, h: s.h, across: true, down: true },
+        .Upright => Step { deed: .Turn, w: s.w, h: s.h },
+    }
+}
+
+fn Rotation.display(r: Rotation, s: Sheet) -> Sheet {
+    let step = r.step(s)
+    if step.swap { return Sheet { w: step.w, h: step.h, pixel: [s.pixel[1], s.pixel[0]], ..s.clone() } }
+    s.clone()
+}
+
+/// Rotate each 4:2:0 plane before the scaler sees it. A 10-bit sample
+/// travels as a pair of bytes.
+fn Rotation.apply(r: Rotation, s: Sheet, raw: [u8], mut out: Vec<u8>) fails { Hand } {
+    if raw.len() != s.bytes() { fail hand("the picture has an unexpected size") }
+    if out.len() != raw.len() { out = Vec.zeroed_u8(raw.len()) }
+    let step = r.step(s)
+    let at: u64 = 0
+    for by in [1u64, 2, 2] {
+        let (w, h) = (s.w / by, s.h / by)
+        let end = at + w * h * (if s.depth > 8 { 2 } else { 1 })
+        turn_plane(raw[at..end], w, h, step, mut out[at..end], step.w / by, step.h / by, s.depth > 8)
+        at = end
+    }
+}

@@ -1,0 +1,197 @@
+/// The filter silencedetect: tells where the sound stays below a level for some time.
+/// The manual describes its options (ffmpeg-filters, "silencedetect"); the edges were measured with files of known samples.
+namespace dropin
+
+@derive(Copy)
+pub struct Quiet {
+    /// Samples below this part of full scale are silent.
+    level: f64 = 0.001
+    /// The shortest silence that is told, in millionths of a second.
+    least: u64 = 2_000_000
+    /// Every channel on its own.
+    apart: bool = false
+}
+
+fn quiet_settings(value: str) -> Quiet fails { Hand } {
+    let q = Quiet {}
+    if value == "" { return q }
+    let named = false
+    let place: u64 = 0
+    for field in value.split(":") {
+        let odd = hand("silencedetect option '$field'")
+        let (key, v) = split_at(field, "=")
+        if field.contains("=") { named = true } else {
+            if named || place > 2 { fail odd }
+            v = field.clone()
+            key = match place { 0 => "n", 1 => "d", _ => "m" }
+            place += 1
+        }
+        if key == "n" || key == "noise" { q.level = level_of(v)? }
+        else if key == "d" || key == "duration" {
+            q.least = micros_of(v)?
+            if q.least == 0 { fail odd }
+        } else if (key == "m" || key == "mono") && (v == "0" || v == "1" || v == "true" || v == "false") { q.apart = v == "1" || v == "true" }
+        else { fail odd }
+    }
+    q
+}
+
+/// A part of full scale, plain or in decibels. From full scale on everything would be silent.
+priv fn level_of(s: str) -> f64 fails { Hand } {
+    let odd = hand("silencedetect noise '$s'")
+    let x = if s.ends_with("dB") {
+        let text = s[..s.len() - 2].clone()
+        if !text.starts_with("-") { fail odd }
+        std.f64.pow(10.0, -decimal_of(text[1..].clone(), "the noise of silencedetect")? / 20.0)
+    } else { decimal_of(s, "the noise of silencedetect")? }
+    if !(x > 0.0 && x < 1.0) { fail odd }
+    x
+}
+
+/// The search through one row of samples: all of them as they come, or those of one channel.
+struct Search {
+    /// Silent samples that a silence needs.
+    need: u64
+    /// Silent samples up to here.
+    run: u64 = 0
+    /// Whether the silence is long enough and still lasts.
+    on: bool = false
+    /// Samples seen so far.
+    seen: u64 = 0
+    /// The sample with which a silence became long enough, then the first loud one behind it, and so on.
+    turns: Vec<u64> = []
+}
+
+/// Goes on with `n` samples; `silent` tells about the one at an index below `n`.
+/// Outside a silence the sample that would complete one is looked at first, and those before it backwards. The first loud one rules out all in front of it, so most are never looked at.
+fn Search.go_on(mut s: Search, n: u64, silent: u64 -> bool) {
+    let i: u64 = 0
+    while i < n {
+        if s.on {
+            while i < n && silent(i) { i += 1 }
+            if i < n {
+                s.turns.push(s.seen + i)
+                s.on = false
+                s.run = 0
+                i += 1
+            }
+            continue
+        }
+        let end = std.num.min(i + s.need - s.run, n)
+        let j = end
+        while j > i && silent(j - 1) { j -= 1 }
+        s.run = if j > i { end - j } else { s.run + end - i }
+        i = end
+        if s.run == s.need {
+            s.turns.push(s.seen + end - 1)
+            s.on = true
+        }
+    }
+    s.seen += n
+}
+
+/// What the filter says about the finished searches, in the order of the samples.
+fn told_silences(rows: Vec<Search>, q: Quiet, rate: u64, channels: u64, frames: u64) -> str {
+    let least = rows[0].need / (if q.apart { 1 } else { channels })
+    let at: Vec<u64> = Vec.filled(rows.len(), 0)
+    let out = ""
+    while true {
+        // The row whose next turn comes first.
+        let next: Option<u64> = .None
+        let first = std.u64.MAX
+        for w in 0..rows.len() {
+            if at[w] >= rows[w].turns.len() { continue }
+            let place = rows[w].turns[at[w]] * rows.len() + w
+            if place < first {
+                first = place
+                next = .Some(w)
+            }
+        }
+        let .Some(w) = next else { break }
+        let turn = rows[w].turns[at[w]]
+        let front = quiet_front(q, w)
+        if at[w] % 2 == 0 { out.push("${front}silence_start: ${short_time(quiet_frame(q, turn, channels) + 1 - least, rate)}\n") } else {
+            let from = quiet_frame(q, rows[w].turns[at[w] - 1], channels) + 1 - least
+            out.push(quiet_end(front, from, quiet_frame(q, turn, channels), rate))
+        }
+        at[w] += 1
+    }
+    // A silence that lasts to the end ends there.
+    for w in 0..rows.len() {
+        if rows[w].on { out.push(quiet_end(quiet_front(q, w), quiet_frame(q, rows[w].turns[rows[w].turns.len() - 1], channels) + 1 - least, frames, rate)) }
+    }
+    out
+}
+
+priv fn quiet_frame(q: Quiet, sample: u64, channels: u64) -> u64 { if q.apart { sample } else { sample / channels } }
+
+priv fn quiet_front(q: Quiet, w: u64) -> str { "[Parsed_silencedetect_0 @ 0x0] ${if q.apart { "channel: $w | " } else { "" }}" }
+
+priv fn quiet_end(front: str, from: u64, to: u64, rate: u64) -> str { "${front}silence_end: ${short_time(to, rate)} | silence_duration: ${short_time(to - from, rate)}\n" }
+
+/// The searches that these settings need.
+fn searches(q: Quiet, rate: u64, channels: u64) -> Vec<Search> fails { Hand } {
+    let least = mp4.scale(q.least, rate, 1_000_000) ?? 0
+    if least == 0 { fail hand("a silence shorter than one sample") }
+    let rows: Vec<Search> = []
+    for _ in 0..(if q.apart { channels } else { 1 }) { rows.push(Search { need: if q.apart { least } else { least * channels } }) }
+    rows
+}
+
+/// A time in seconds: six digits behind the point, or six that count when it is below one, without zeros at the end.
+fn short_time(frames: u64, rate: u64) -> str {
+    let x = frames.to_f64() * (1.0 / rate.to_f64())
+    let digits: u64 = 6
+    let edge = 0.1
+    while x > 0.0 && x < edge && digits < 12 {
+        digits += 1
+        edge = edge / 10.0
+    }
+    let by: f64 = 1.0
+    for _ in 0..digits { by *= 10.0 }
+    // Times of whole samples often lie on a half. printf goes by the exact number, which is a little beside it.
+    let y = x * by
+    let down = std.f64.floor(y)
+    let beside = std.f64.fma(x, by, -y)
+    let v = down.to_u64()
+    if y - down > 0.5 || (y - down == 0.5 && (beside > 0.0 || (beside == 0.0 && v % 2 == 1))) { v += 1 }
+    let unit = by.to_u64()
+    let rest = "${v % unit}"
+    let s = "${v / unit}."
+    for _ in rest.len()..digits { s.push("0") }
+    s.push(rest)
+    while s.ends_with("0") { s = s[..s.len() - 1].clone() }
+    if s.ends_with(".") { s = s[..s.len() - 1].clone() }
+    s
+}
+
+/// What silencedetect tells about a part of the WAV file at `path`, with samples of 16 bits or in floating point, and how many frames the part has.
+pub fn silences_of(path: str, q: Quiet, from: u64, long: Option<u64>) -> (str, u64) needs { std.sys.Fs } fails { Hand } {
+    let m = Middle.of(path)?
+    let whole = m.wav.f.kind == .S16
+    if !whole && m.wav.f.kind != .F32 { fail hand("samples of another kind than 16 bits or floating point") }
+    if from > 0 && from >= m.wav.frames { fail hand("the part begins behind the end of $path") }
+    let frames = std.num.min(m.wav.frames - from, long ?? std.u64.MAX)
+    let (fd, _) = open_plain(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = m.wav.f.frame()
+    let channels = m.wav.f.channels
+    let rows = searches(q, m.wav.f.rate, channels)?
+    // Whole numbers are compared with a whole number, the level cut off.
+    let limit = (q.level * 32767.0).to_i32()
+    let step = rows.len()
+    let frame: u64 = 0
+    while frame < frames {
+        let n = std.num.min(frames - frame, 1_048_576 / size)
+        let b = piece(fd, m.wav.data_at + (from + frame) * size, n * size)?
+        if b.len() != n * size { fail hand("$path is cut off") }
+        let d = b.view_of()
+        for w in 0..step {
+            let count = n * channels / step
+            if whole { rows[w].go_on(count, { i => std.bytes.load_i16_le(d, 2 * (i * step + w)).to_i32().abs() < limit }) }
+            else { rows[w].go_on(count, { i => std.f64.abs(std.f32.from_bits(std.bytes.load_u32_le(d, 4 * (i * step + w))).to_f64()) < q.level }) }
+        }
+        frame += n
+    }
+    (told_silences(rows, q, m.wav.f.rate, channels, frames), frames)
+}

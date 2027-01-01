@@ -15,6 +15,8 @@ pub struct Shape {
     pub colour: Colour
     /// Whether samples use all values from 0 to 255.
     pub full_range: bool
+    /// Chroma centred between columns as in JPEG, rather than at the left.
+    pub centred: bool = false
     /// Whether every picture is shown equally long. Otherwise the stream tells no rate.
     pub steady: bool
     /// The shape of a pixel; 0 is not told.
@@ -159,8 +161,12 @@ pub fn Shape.put_rest(s: Shape, mut p: Pen, delay: u64, kept: u64) {
     p.put(2, if s.full_range { 3 } else { 1 })
     let (primaries, transfer, matrix): (u8, u8, u8) = match s.colour { .Unknown => (2, 2, 2), .Bt709 => (1, 1, 1), .Bt601 => (6, 6, 6), .Bt470 => (5, 6, 5), .Codes(a, b, c) => (a, b, c) }
     for x in [primaries, transfer, matrix] { p.put(8, x.to_u64()) }
-    // Chroma lies as usual. Then two fields in a frame, at a fixed rate.
-    p.put(1, 0)
+    // VUI chroma sample location (E.2.1): type 1 for both fields of centred 4:2:0.
+    if s.centred {
+        p.put(1, 1)
+        p.ue(1)
+        p.ue(1)
+    } else { p.put(1, 0) }
     p.put(1, if s.steady { 1 } else { 0 })
     if s.steady {
         p.put(32, s.per)

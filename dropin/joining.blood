@@ -52,8 +52,9 @@ priv fn elements(d: [u8], from: u64, to: u64) -> Vec<mkv.Element> {
 }
 
 /// The metadata for the whole of a Matroska file (RFC 9559, 5.1.8). Goes from one outer element to the next.
-priv fn tags_of_matroska(fd: std.os.Fd, size: u64, title: str) -> Tags needs { std.sys.Fs } fails { Hand } {
+priv fn tags_of_matroska(fd: std.os.Fd, size: u64, title: str, verify: bool = false) -> Tags needs { std.sys.Fs } fails { Hand } {
     let t = Tags {}
+    let room = MOST_TAGS
     if title != "" { t.add(.Title, title) }
     let at: u64 = 0
     let n: u64 = 0
@@ -68,6 +69,13 @@ priv fn tags_of_matroska(fd: std.os.Fd, size: u64, title: str) -> Tags needs { s
             continue
         }
         if e.unknown || e.size > size - at { fail hand("the input has parts of unknown length") }
+        if verify {
+            check_matroska_element(fd, at, e, size)?
+            if e.id == TAGS || e.id == 0x1654AE6B {
+                if e.size > room { fail hand("the input has very long headers") }
+                room -= e.size
+            }
+        }
         // Roles of tracks: for people who hear or see badly, the original language, a commentary (RFC 9559, 5.1.4.1.6 to 5.1.4.1.11).
         if e.id == 0x1654AE6B && e.size <= MOST_TAGS {
             let b = piece(fd, at + e.at, e.size)?

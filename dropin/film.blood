@@ -8,7 +8,9 @@ namespace dropin
 pub struct Film {
     pub movie: mp4.Movie
     pub track: u64
+    /// Coded size, before any display rotation.
     pub sheet: Sheet
+    rotation: Rotation
     /// What the headers say about the pictures.
     pub looks: Looks
     /// Seconds between two pictures as a fraction, when it is always the same.
@@ -61,10 +63,11 @@ pub fn look_at_film(path: str, told: bool, r: Option<Request>) -> Opened needs {
     Opened { others: m.tracks.len() - 1, movie: move m, input: move input, track: k, number: k }
 }
 
-/// Everything about a film that its headers tell.
-pub fn Film.open(path: str, move m: mp4.Movie, k: u64, told: u64, others: u64) -> Film needs { std.sys.Fs } fails { Hand } {
+/// Everything about a film that its headers tell. Only still picture
+/// extraction applies the display matrix; other jobs must refuse it.
+pub fn Film.open(path: str, move m: mp4.Movie, k: u64, told: u64, others: u64, pictures: bool = false) -> Film needs { std.sys.Fs } fails { Hand } {
     let l = lane_of(m, Stream { input: 0, number: k })?
-    let (sheet, looks) = sheet_of(path, m, k, l.packets[0].pos) catch {
+    let (sheet, looks, rotation) = sheet_of(path, m, k, l.packets[0].pos, pictures) catch {
         mp4.Bad { why } => fail hand("$path: $why")
         Hand { why } => fail hand(why)
     }
@@ -98,7 +101,7 @@ pub fn Film.open(path: str, move m: mp4.Movie, k: u64, told: u64, others: u64) -
         end = std.num.max(end, q.pts + q.duration.to_i64() + l.shift)
         bytes += q.size
     }
-    Film { movie: move m, track: k, frame_bytes: bytes / std.num.max(1, l.packets.len()), sheet: move sheet, looks: move looks, step, scale: l.scale, end, shift: l.shift, shown: told > 0, sounding: others > 0 }
+    Film { movie: move m, track: k, rotation, frame_bytes: bytes / std.num.max(1, l.packets.len()), sheet: move sheet, looks: move looks, step, scale: l.scale, end, shift: l.shift, shown: told > 0, sounding: others > 0 }
 }
 
 /// Whether a picture begins exactly at this time, in millionths of a second. Without a filter for the rate ffmpeg fills a steady rate from the start of the part on. When the first picture
@@ -169,8 +172,9 @@ fn Film.first_from(f: Film, want: i64) -> i64 fails { Hand } {
 }
 
 /// What the pictures of a track are like in memory. `place` is where its first packet lies.
-priv fn sheet_of(path: str, m: mp4.Movie, k: u64, place: u64) -> (Sheet, Looks) needs { std.sys.Fs } fails { mp4.Bad, Hand } {
-    if turn_of(m, m.tracks[k])? != "" { fail hand("the pictures of $path are turned") }
+priv fn sheet_of(path: str, m: mp4.Movie, k: u64, place: u64, pictures: bool) -> (Sheet, Looks, Rotation) needs { std.sys.Fs } fails { mp4.Bad, Hand } {
+    let rotation = rotation_of(m, m.tracks[k].track_header, .Track)?
+    if rotation_of(m, m.header, .Movie)? != .Upright || (!pictures && rotation != .Upright) { fail hand("the pictures of $path are turned") }
     let (fd, _) = open_plain(path)?
     defer std.sys.Fs.close_quiet(move fd)
     let start = if m.tracks[k].codec == "vp9" { piece(fd, place, 64)?.view_of().to_vec() } else { Vec<u8>.new() }
@@ -179,7 +183,8 @@ priv fn sheet_of(path: str, m: mp4.Movie, k: u64, place: u64) -> (Sheet, Looks) 
     if across != down && across != 0 { fail hand("the pixels of $path are not square") }
     let space = match x.matrix { 1 => "bt709", 5 => "bt470bg", 6 => "smpte170m", 9 => "bt2020nc", 2 => "unknown", _ => fail hand("$path has colours of the kind ${x.matrix}") }
     let (depth, tall) = x.depth()?
-    (Sheet { w: x.width, h: x.height, grain: .Planar, space, full: x.full ?? false, depth, tall, pixel: [across, down] }, move x)
+    if rotation != .Upright && (tall || x.fields) { fail hand("the turned pictures of $path are 4:2:2 or interlaced") }
+    (Sheet { w: x.width, h: x.height, grain: .Planar, space, full: x.full ?? false, depth, tall, pixel: [across, down] }, move x, rotation)
 }
 
 /// How many places lie in front of the last picture.
@@ -340,7 +345,7 @@ priv fn Film.run(f: Film, input: mp4.Input, w: Wanted, quick: bool, front: str, 
         if many > 1 { for _ in 0..many { tasks.push_linear(fork { crew.work(d) }) } }
         let painting = if sharing { std.num.min(threads, std.num.max(2u64, (threads + 2) / 3)) } else { threads }
         let makers = std.num.min(painting, w.most ?? painting)
-        for _ in 0..makers { tasks.push_linear(fork { if trays.len() == 0 { print_orders(crew, queue, f.sheet, to, folder, lead, door, turns, trouble) } else { paint_orders(crew, queue, f.sheet, trays[0], trouble) } }) }
+        for _ in 0..makers { tasks.push_linear(fork { if trays.len() == 0 { print_orders(crew, queue, f.sheet, f.rotation, to, folder, lead, door, turns, trouble) } else { paint_orders(crew, queue, f.sheet, trays[0], trouble) } }) }
         let r = try pass_on(f, w, from, crew, mut eyes, late, d, queue, trouble, front, trays, mut pulse)
         std.sync.Channel.close(queue)
         crew.stop()
@@ -389,9 +394,10 @@ fn stage_picture(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoE
 }
 
 /// One thread that makes files until there are no more pictures.
-priv fn print_orders(crew: Crew, queue: std.sync.Channel<Order>, s: Sheet, to: Finish, folder: str, lead: u64, door: Option<Door>, turns: Vec<std.sync.Semaphore>, trouble: std.sync.Mutex<str>) needs { std.sys.Fs, std.tasks.Tasks, dropin.system.Kernel } {
+priv fn print_orders(crew: Crew, queue: std.sync.Channel<Order>, s: Sheet, rotation: Rotation, to: Finish, folder: str, lead: u64, door: Option<Door>, turns: Vec<std.sync.Semaphore>, trouble: std.sync.Mutex<str>) needs { std.sys.Fs, std.tasks.Tasks, dropin.system.Kernel } {
     let r = try {
-        let press = Press.new(s, to)?
+        let press = Press.new(rotation.display(s), to)?
+        let turned = Vec<u8>.new()
         let (raw, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
         loop {
             let got = try queue.recv()
@@ -402,7 +408,10 @@ priv fn print_orders(crew: Crew, queue: std.sync.Channel<Order>, s: Sheet, to: F
             if fits { frame.write(mut raw) }
             crew.give_back(move frame)
             if !fits { fail hand("the pictures change their size") }
-            press.make(raw.view_of(), mut out)?
+            if rotation == .Upright { press.make(raw.view_of(), mut out)? } else {
+                rotation.apply(s, raw.view_of(), mut turned)?
+                press.make(turned, mut out)?
+            }
             if door is .Some(x) {
                 let (mine, next) = (turn % TURNS, (turn + 1) % TURNS)
                 turns[mine].acquire(1)

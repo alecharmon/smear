@@ -139,7 +139,7 @@ priv fn prepare(s: Setting, args: Vec<std.bytes.Bytes>, tls: bool) -> Ready need
     let m = Manner.take(mut c)?
     if c.outputs.len() != 1 { fail hand("there is more than one output") }
     let format = format_of(mut c.outputs[0])?
-    check_early(c, format)?
+    check_early(mut c, format)?
     if m.info {
         // The description shows the names as they were given.
         for p in c.inputs {
@@ -221,13 +221,31 @@ priv fn do_it(s: Setting, mut x: Ready, note: dropin.system.Note) -> str needs {
     }
     if batch is .Some(b) { b.forget() }
     let told = r?
+    if x.m.warnings && !x.c.trailing.is_empty() { std.sys.Stdio.eprintln("Trailing option(s) found in the command: may be ignored.") }
     told.more = "${told.more}${pulse.closing}"
     told.show(x.m, (std.perf.now_ns() - x.begun).to_f64() / 1e9)
     what
 }
 
 /// Which options a job for this format could use at all. What is not among them ends here, before any file is opened; [[Command.leftover]] asks once more at the end.
-priv fn check_early(c: Command, format: str) fails { Hand } {
+priv fn check_early(mut c: Command, format: str) fails { Hand } {
+    let movie = format == "mp4" || format == "mov" || format == "ipod"
+    for g in c.trailing {
+        if g.faststart() && !movie { continue }
+        if g.name == "vn" && "ipod opus wav flac mp3".split(" ").contains(format) { continue }
+        if g.name == "c" && ((format == "ipod" && g.value == "copy") || (format == "opus" && g.value == "libopus")) { continue }
+        fail hand("the option ${g.written} stands behind the last file")
+    }
+    // yt-dlp supplies +faststart to every muxer. Only MOV-family jobs
+    // should see it; keep the original argument bytes intact for handoff.
+    if !movie {
+        for i in 0..c.outputs[0].given.len() {
+            if c.outputs[0].given[i].faststart() {
+                let _ = c.outputs[0].given.try_remove(i)
+                break
+            }
+        }
+    }
     let out = c.outputs[0]
     let copied = out.copies("v") && out.copies("a")
     let names = match format {
@@ -240,24 +258,29 @@ priv fn check_early(c: Command, format: str) fails { Hand } {
         "gif" => "f c ss t to an sn dn loop filter"
         "rawvideo" | "yuv4mpegpipe" => "f c ss t to map an sn dn frames filter pix_fmt"
         "mp3" => "f c ss t to map vn sn dn ar ac b q filter threads"
-        _ => "f c ss t to map vn sn dn ar ac b filter compression_level threads"
+        _ => if format == "opus" && out.copies("a") { "f c map vn sn dn movflags" } else { "f c ss t to map vn sn dn ar ac b filter compression_level threads" }
     }
     let known = names.split(" ")
-    for g in out.given { if !known.contains(g.name) { fail hand("the option ${g.written} for the output is not used for $format here") } }
+    let sequence = sequence_kind(c, format) != ""
+    for g in out.given { if !known.contains(g.name) && !(sequence && g.name == "r") { fail hand("the option ${g.written} for the output is not used for $format here") } }
     // Filters that no job has: this matters for standard input, which would have to be read before the job itself asks.
     for g in out.given {
         if g.name != "filter" || out.has("qp") || makes_film(out, format) || format == "image2" || format == "gif" || format == "rawvideo" || format == "yuv4mpegpipe" { continue }
         let (name, _) = split_at(g.value, "=")
         if name == "loudnorm" && format == "wav" && !is_stdin(c.inputs[0].name) { continue }
-        if name != "volume" && name != "volumedetect" { fail hand("the filter '${g.value}' is not one of ours") }
+        if name != "volume" && name != "volumedetect" && name != "silencedetect" { fail hand("the filter '${g.value}' is not one of ours") }
     }
-    let before = "ss t to f safe threads".split(" ")
+    let before = "ss sseof t to f safe threads".split(" ")
     let shot = "f framerate video_size draw_mouse".split(" ")
     for p in c.inputs {
+        if p.has("sseof") {
+            if c.inputs.len() != 1 || !is_plain(p.name) || p.has("f") { fail hand("-sseof needs one local file") }
+            if p.has("ss") || out.has("ss") || p.has("to") || out.has("to") { fail hand("-sseof together with -ss or -to") }
+            if format != "image2" && !"wav s16le s24le f32le flac mp3 ipod opus".split(" ").contains(format) { fail hand("-sseof for $format") }
+        }
         // The screen has options of its own.
         let grabbed = format == "image2" && c.inputs.len() == 1 && p.asks("f") == "x11grab"
-        let sequence = format == "mp4" && c.inputs.len() == 1 && ending_of(p.name) == "png"
-        for g in p.given { if !before.contains(g.name) && !(sequence && (g.name == "framerate" || g.name == "start_number")) && !(grabbed && shot.contains(g.name)) { fail hand("the option ${g.written} for the input is not used here") } }
+        for g in p.given { if !before.contains(g.name) && !(sequence && (g.name == "framerate" || g.name == "r" || g.name == "start_number")) && !(grabbed && shot.contains(g.name)) { fail hand("the option ${g.written} for the input is not used here") } }
     }
     for g in out.given { if g.name == "ac" && g.value != "1" && g.value != "2" { fail hand("the output has ${g.value} channels") } }
 }
@@ -292,13 +315,19 @@ priv fn is_sound(name: str) -> bool { "mp3 wav flac m4a opus ogg oga ac3 dts aac
 
 /// Finds the job that fits and lets it make the new file under the name `place`.
 pub fn work(mut c: Command, s: Setting, format: str, place: str, mut what: str, mut batch: Option<Batch>, mut pulse: Pulse) -> Told needs { std.sys.Unix, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, dropin.system.Kernel, mp4.Blocks, net.Web } fails { Hand } {
+    if format == "opus" && c.outputs[0].copies("a") {
+        ask(s.wish, "copy")?
+        what = "copied"
+        return opus_copy_job(mut c, place, pulse)?
+    }
     // A working encoder is useful on its own even when the installed
     // comparator would normally win on listening or image quality.
     let lossy = format == "mp3" || format == "opus" || (format == "image2" && ending_of(c.outputs[0].name) == "webp")
     let w = if lossy && s.wish == .Best && s.named == "" && find_other(s) is .None { Wish.Standalone } else { s.wish }
-    if format == "mp4" && c.inputs.len() == 1 && ending_of(c.inputs[0].name) == "png" {
-        what = "PNG sequence to h264"
-        return sequence_job(mut c, s, place, mut pulse)?
+    let sequence = sequence_kind(c, format)
+    if sequence != "" {
+        what = if c.inputs.len() == 1 { "$sequence sequence to h264" } else { "$sequence sequence and WAV to h264 and AAC" }
+        return sequence_job(mut c, s, place, mut pulse, sequence)?
     }
     if format == "mov" && asks_prores(c.outputs[0]) { return prores_job(mut c, w, place, mut what, mut pulse)? }
     if makes_film(c.outputs[0], format) && !is_sound(c.inputs[0].name) { return encode_job(mut c, s, format, place, mut what, mut pulse)? }

@@ -70,11 +70,12 @@ priv fn language_of(code: u64) -> str fails { Hand } {
 
 /// How the picture is turned, from the matrix in the header of its track.
 pub fn turn_of(m: mp4.Movie, t: mp4.Track) -> str fails { mp4.Bad, Hand } {
-    let at: u64 = if mp4.get8(m.head, t.track_header, 0)? == 1 { 52 } else { 40 }
-    let x: Vec<u64> = [mp4.get32(m.head, t.track_header, at + 4 * i)? for i in 0..9u64]
-    let (one, less): (u64, u64) = (0x10000, 0xFFFF0000)
-    if x[2] != 0 || x[5] != 0 || x[8] != 0x4000_0000 { fail hand("the picture is turned in a rare way") }
-    let turn = if x[0] == one && x[1] == 0 && x[3] == 0 && x[4] == one { return "" } else if x[0] == 0 && x[1] == one && x[3] == less && x[4] == 0 { "-90.00" } else if x[0] == 0 && x[1] == less && x[3] == one && x[4] == 0 { "90.00" } else if x[0] == less && x[1] == 0 && x[3] == 0 && x[4] == less { "-180.00" } else { fail hand("the picture is turned in a rare way") }
+    let turn = match rotation_of(m, t.track_header, .Report)? {
+        .Upright => return "",
+        .Clock => "-90.00",
+        .Counter => "90.00",
+        .Half => "-180.00",
+    }
     "    Side data:\n      displaymatrix: rotation of $turn degrees\n"
 }
 
@@ -537,7 +538,7 @@ priv const DTS_RATES: [u64; 25] = [
 priv const AC3_RATES: [u64; 19] = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640]
 
 /// The name and the text of the comments in the second packet of Ogg, for Opus (RFC 7845, 5.2) and Vorbis (Vorbis I, 5).
-priv fn comments_of_ogg(d: [u8]) -> Vec<(str, str)> fails { Hand } {
+fn comments_of_ogg(d: [u8]) -> Vec<(str, str)> fails { Hand } {
     let odd = hand("the comments of the input are of a rare kind")
     let at = std.num.min(std.bytes.find(d, 0, d.len(), "OpusTags"), std.bytes.find(d, 0, d.len(), b"\x03vorbis"))
     if at + 16 > d.len() { fail odd }
@@ -546,7 +547,7 @@ priv fn comments_of_ogg(d: [u8]) -> Vec<(str, str)> fails { Hand } {
     let r = std.bytes.Reader.new(d[from..])
     let vendor = r.u32_le() ?? 0
     if r.skip(vendor.to_u64()) is .None { fail odd }
-    let count = r.u32_le() ?? 0
+    let .Some(count) = r.u32_le() else { fail odd }
     let out: Vec<(str, str)> = []
     for _ in 0..count {
         let .Some(n) = r.u32_le() else { fail odd }

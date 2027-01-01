@@ -1,0 +1,71 @@
+namespace dropin
+
+test "silencedetect reads its options by name and by place" {
+    let n = quiet_settings("")?
+    assert n.level == 0.001 && n.least == 2_000_000 && !n.apart
+    let p = quiet_settings("noise=-40dB:d=0.5")?
+    assert std.f64.abs(p.level - 0.01) < 1e-12 && p.least == 500_000
+    let q = quiet_settings("0.01:0.25:1")?
+    assert q.level == 0.01 && q.least == 250_000 && q.apart
+}
+
+test "silencedetect leaves other values to ffmpeg" {
+    for value in ["n=-30DB", "n=3dB", "n=0", "n=1", "n=1e-2", "n=-1", "d=0", "d=-1", "d=0.5,volume=2", "m=2", "x=1", "n=0.1:0.5", "0.1:1:0:1"] {
+        let r = try quiet_settings(value)
+        assert r is .Err(_)
+    }
+}
+
+/// The lines for frames where `x` is loud and `.` is silent, without what stands in front of each. The samples come in pieces of `piece` frames.
+priv fn found(q: Quiet, rate: u64, channels: [str], piece: u64 = 100) -> str fails { Hand } {
+    let rows = searches(q, rate, channels.len())?
+    let step = rows.len()
+    let n = channels[0].len()
+    let at: u64 = 0
+    while at < n {
+        let m = std.num.min(piece, n - at)
+        for w in 0..step {
+            rows[w].go_on(m * channels.len() / step, { i =>
+                let k = i * step + w
+                let f = at + k / channels.len()
+                channels[k % channels.len()][f..f + 1] == "."
+            })
+        }
+        at += m
+    }
+    told_silences(rows, q, rate, channels.len(), n).replace("[Parsed_silencedetect_0 @ 0x0] ", "")
+}
+
+test "a silence counts from the shortest length on and may last to the end" {
+    let q = Quiet { least: 300_000 }
+    assert found(q, 10, ["x..x...x"])? == "silence_start: 0.4\nsilence_end: 0.7 | silence_duration: 0.3\n"
+    assert found(q, 10, ["...."])? == "silence_start: 0\nsilence_end: 0.4 | silence_duration: 0.4\n"
+    assert found(q, 10, ["xxxx"])? == ""
+}
+
+test "channels are silent together or each on its own" {
+    assert found(Quiet { least: 300_000 }, 10, ["....x...", "x......."])? == "silence_start: 0.1\nsilence_end: 0.4 | silence_duration: 0.3\nsilence_start: 0.5\nsilence_end: 0.8 | silence_duration: 0.3\n"
+    assert found(Quiet { least: 300_000, apart: true }, 10, ["....x", "x...."])? ==
+        "channel: 0 | silence_start: 0\nchannel: 1 | silence_start: 0.1\nchannel: 0 | silence_end: 0.4 | silence_duration: 0.4\nchannel: 1 | silence_end: 0.5 | silence_duration: 0.4\n"
+}
+
+test "short times keep six digits that count" {
+    assert short_time(1000, 48000) == "0.0208333"
+    assert short_time(98, 48000) == "0.00204167"
+    assert short_time(98544, 44100) == "2.234558"
+    assert short_time(1048001, 8000) == "131.000125"
+    assert short_time(0, 8000) == "0"
+    // Halves: the numbers nearest to 10.5006875 and 1.9955625 are a little below them.
+    assert short_time(504033, 48000) == "10.500687"
+    assert short_time(95787, 48000) == "1.995562"
+}
+
+test "the pieces in which the samples come do not matter" {
+    let row = ["x....xx.x...........x.x....", ".....x...xxx....x......x..."]
+    for apart in [false, true] {
+        let q = Quiet { least: 400_000, apart }
+        let all = found(q, 10, row)?
+        assert all.contains("silence_end")
+        for piece in 1..12u64 { assert found(q, 10, row, piece)? == all }
+    }
+}

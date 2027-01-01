@@ -24,6 +24,7 @@ struct WebTrack {
     padding: u64 = 0
     channels: u64 = 0
     rate: u64 = 48_000
+    siting: [u64; 2] = [0; 2]
     /// End of the last packet in milliseconds, including the decoder delay.
     end: u64 = 0
 }
@@ -55,19 +56,19 @@ fn webm_step(packets: Vec<mkv.Raw>) -> u64 fails { Hand } {
 
 /// Keep only complete WebM downloads. In particular, never silently drop an
 /// auxiliary stream, the first packet of a lace, a subtitle or a chapter.
-priv fn web_input(fd: std.os.Fd, path: str, video: bool) -> (Page, WebTrack) needs { std.sys.Fs } fails { Hand, mp4.Bad, std.sys.IoError } {
+priv fn web_input(fd: std.os.Fd, path: str, video: bool, timing: MuxTime) -> (Page, WebTrack) needs { std.sys.Fs } fails { Hand, mp4.Bad, std.sys.IoError } {
     let f = mkv.File.read(fd, .Webm)?
     let odd = hand("$path is not a complete single-track WebM download")
     if f.kind != "webm" || f.incomplete || f.damaged != 0 || f.another || f.chapters || !f.attachments.is_empty() ||
        f.tick != 1_000_000 || f.begin != .Some(0) || f.tracks.len() != 1 { fail odd }
     if video && f.tracks[0].step == 0 { f.tracks[0].step = webm_step(f.tracks[0].packets)? }
-    let track = web_blocks(f, 0, video)?
+    let track = web_blocks(f, 0, video, timing)?
     let page = page_of_matroska(path, f, fd, f.size, .Some(track.end))?
     (move page, move track)
 }
 
 /// Validate the WebM clock and codec setup before copying to either container.
-fn web_blocks(f: mkv.File, index: u64, video: bool) -> WebTrack fails { Hand, mp4.Bad } {
+fn web_blocks(f: mkv.File, index: u64, video: bool, timing: MuxTime = .Truncate) -> WebTrack fails { Hand, mp4.Bad } {
     let odd = hand("unsupported WebM track or block timing")
     let t = f.tracks[index]
     if t.packets.is_empty() || t.packets[0].begin() != 0 || !t.packets[0].key || t.stretch != 1.0 ||
@@ -79,7 +80,7 @@ fn web_blocks(f: mkv.File, index: u64, video: bool) -> WebTrack fails { Hand, mp
         if t.kind != 1 || (t.codec != .Vp9 && t.codec != .Av1) || t.delay != 0 || t.drop_end != 0 ||
            t.step < 1_000_000 || t.step > 1_000_000_000 || t.unit > 0 || t.crop != [0u64; 4] ||
            (t.codec == .Vp9 && !setup.is_empty()) { fail odd }
-        length = t.step / f.tick
+        length = if timing == .Nearest { (t.step + f.tick / 2) / f.tick } else { t.step / f.tick }
     } else {
         if t.kind != 2 || t.codec != .Opus || t.rate != 48000.0 || t.channels < 1 || t.channels > 2 ||
            setup.len() != 19 || !std.bytes.eq(setup[..8], b"OpusHead") || setup[8] != 1 ||
@@ -88,9 +89,8 @@ fn web_blocks(f: mkv.File, index: u64, video: bool) -> WebTrack fails { Hand, mp
         if mp4.scale(t.delay, 48_000, 1_000_000_000)? != skip { fail odd }
         let cut = mp4.scale(t.drop_end, 48_000, 1_000_000_000)?
         if cut >= last.samples.to_u64() { fail odd }
-        // If a block has no duration, FFmpeg truncates its packet length
-        // to whole ticks (including 2.5 ms Opus frames).
-        length = last.samples.to_u64() / 48
+        // Only infer a duration when the block has none of its own.
+        length = (last.samples.to_u64() + (if timing == .Nearest { 24 } else { 0 })) / 48
         if t.last_length != 0 { length = t.last_length }
     }
     let (bytes, prev, after) = (0u64, -1i64, 0u64)
@@ -106,7 +106,7 @@ fn web_blocks(f: mkv.File, index: u64, video: bool) -> WebTrack fails { Hand, mp
     }
     let end = prev.to_u64() + length
     WebTrack { codec: t.codec_id.clone(), blocks: move blocks, setup: setup.to_vec(),
-               bytes, step: t.step, delay: t.delay, padding: t.drop_end, channels: t.channels, end }
+               bytes, step: t.step, delay: t.delay, padding: t.drop_end, channels: t.channels, siting: t.colour.siting, end }
 }
 
 /// Matroska permits in-band parameter sets. The array_completeness bit
@@ -224,6 +224,45 @@ priv fn web_movie(m: mp4.Movie, path: str, matroska: bool) -> (Page, WebTrack) n
     (move page, WebTrack { codec: move codec, blocks: move blocks, setup: move setup, bytes, step, end })
 }
 
+/// Samples cut by the edit beyond any trim already in the last table entry.
+/// The edit uses movie ticks. The media duration uses exact sample ticks.
+priv fn aac_cut(t: mp4.Track, scale: u64, ticks: u64, last: u64, fragmented: bool = false) -> u64 fails { Hand, mp4.Bad } {
+    let odd = hand("the AAC edit does not identify a safe end inside the last packet")
+    if t.edits.is_empty() { return 0 }
+    let e = t.edits[0]
+    if e.rate != 0x10000 || scale == 0 { fail odd }
+    if fragmented && e.length == 0 { return 0 }
+    let rate = t.timescale
+    let start = e.start.to_u64()
+    let shown = ticks - start
+    let length = mp4.scale(shown, scale, rate)?
+    let given = e.length
+    if !fragmented {
+        let before = ticks - last
+        if given == 0 || t.duration <= before || t.duration > ticks { fail odd }
+        // At most mp4.MOST packets of 1024 samples times a 32-bit movie scale.
+        let movie = (t.duration - start) * scale
+        if given > (movie + rate - 1) / rate { fail odd }
+        if t.duration < ticks || last < 1024 {
+            // A shortened media duration already accounts for the cut.
+            // Allow rounding in either direction, but never omit a packet.
+            if (last < 1024 && t.duration != ticks) || given < movie / rate ||
+               mp4.scale(given, rate, scale)? <= before - start { fail odd }
+            return ticks - t.duration
+        }
+        // No sample-accurate duration to disambiguate a partial tick.
+        if given < length && (given == movie / rate || given * rate % scale != 0) { fail odd }
+    }
+    // The edit can end inside of the last packet, whose table entry still has the whole 1024 samples.
+    let cut = 0u64
+    if given != length && given != length + 1 {
+        let kept = mp4.scale(given, rate, scale)?
+        if fragmented || kept >= shown || shown - kept >= last { fail odd }
+        cut = shown - kept
+    }
+    cut
+}
+
 /// AAC-LC has 1024 samples per packet. Matroska keeps the decoder
 /// priming in CodecDelay and trims a partial final packet with DiscardPadding.
 priv fn web_aac(m: mp4.Movie, index: u64) -> (WebTrack, Option<Fragments>) fails { Hand, mp4.Bad } {
@@ -258,26 +297,26 @@ priv fn web_aac(m: mp4.Movie, index: u64) -> (WebTrack, Option<Fragments>) fails
     }
     if track.blocks.len() != count || ticks <= edit.to_u64() { fail odd }
     let shown = ticks - edit.to_u64()
-    if !t.edits.is_empty() && t.edits[0].length != 0 {
-        let length = mp4.scale(shown, m.timescale, rate)?
-        let given = t.edits[0].length
-        if given != length && given != length + 1 { fail odd }
-    }
+    let cut = aac_cut(t, m.timescale, ticks, last, m.has_moofs)?
     // A short fragment specifies a duration only. In a flat MP4 the
     // sample table also signals how many decoded samples to discard.
-    if !m.has_moofs { track.padding = mp4.scale(1024 - last, 1_000_000_000, rate)? }
+    if !m.has_moofs { track.padding = mp4.scale(1024 - last + cut, 1_000_000_000, rate)? }
     track.end = track.blocks[count - 1].time + mp4.scale(last, 1000, rate)?
     let facts: Option<Fragments> = if m.has_moofs { .Some(Fragments { bytes: track.bytes, ticks, step: 1024, start: 0, shown, last: 0 }) } else { .None }
     (move track, facts)
 }
 
-priv fn web_source(fd: std.os.Fd, path: str, video: bool, matroska: bool) -> (Page, WebTrack) needs { std.sys.Fs } fails { Hand, mp4.Bad, std.sys.IoError } {
-    if container_of(path)? != .Movie { return web_input(fd, path, video)? }
+priv fn web_source(fd: std.os.Fd, path: str, video: bool, matroska: bool, timing: MuxTime) -> (Page, WebTrack) needs { std.sys.Fs } fails { Hand, mp4.Bad, std.sys.IoError } {
+    if container_of(path)? != .Movie { return web_input(fd, path, video, timing)? }
     let m = mp4.Movie.read(fd)?
     if m.tracks.len() != 1 { fail hand("$path is not a single-track download") }
     if video { return web_movie(m, path, matroska)? }
     if !matroska { fail hand("WebM needs Opus audio") }
     let (audio, facts) = web_aac(m, 0)?
+    // The older MOV reader exposes the full AAC frame in a fragment.
+    if timing == .Legacy && m.has_moofs {
+        audio.end = audio.blocks[audio.blocks.len() - 1].time + mp4.scale(1024, 1000, audio.rate)?
+    }
     (page_of_movie(path, m, m.size, facts, true)?, move audio)
 }
 
@@ -321,11 +360,14 @@ pub fn webm_job(mut c: Command, place: str, p: Pulse, format: str) -> Told needs
         } else {
             let (a, _) = open_plain(c.inputs[1].name)?
             defer std.sys.Fs.close_quiet(move a)
-            let (picture_page, pictures) = web_source(v, c.inputs[0].name, true, matroska)?
-            let (sound_page, sound) = web_source(a, c.inputs[1].name, false, matroska)?
+            let timing = installed_timing()
+            let legacy = timing == .Legacy
+            let (picture_page, pictures) = web_source(v, c.inputs[0].name, true, matroska, timing)?
+            let (sound_page, sound) = web_source(a, c.inputs[1].name, false, matroska, timing)?
+            if legacy { legacy_matroska(mut pictures, mut sound)? }
             pages.push(move picture_page)
             pages.push(move sound_page)
-            webm_write(place, v, a, pictures, sound, pages, picks, mut told)?
+            webm_write(place, v, a, pictures, sound, pages, picks, mut told, legacy)?
         }
         told.size = size_of_new(place)?
         told.heads = say_copy(p, move pages, picks, format, c.outputs[0].name, .Some(Rate { n: 1000 }), "", "")
@@ -337,15 +379,23 @@ pub fn webm_job(mut c: Command, place: str, p: Pulse, format: str) -> Told needs
     }
 }
 
-/// Older muxers move both streams forward instead of storing AAC
-/// priming and padding. web_aac already added the rounded delay to every
-/// audio block, so only video needs moving. The last AAC packet plays whole.
+/// Older muxers handle a negative start differently for AAC and Opus.
 fn legacy_matroska(mut video: WebTrack, mut audio: WebTrack) fails { mp4.Bad } {
     let shift = mp4.scale(audio.delay, 1, 1_000_000)?
+    if audio.codec == "A_OPUS" {
+        // A separate Opus input starts at negative CodecDelay. Older
+        // muxers rebase its timestamps while keeping pre-skip and padding.
+        for k in mut audio.blocks { k.time += shift }
+        audio.end += shift
+        return
+    }
+    // web_aac already added the rounded AAC delay to every audio block.
+    // Move video to match and let the parser infer each whole packet's duration.
     for k in mut video.blocks { k.time += shift }
     video.end += shift
     audio.delay = 0
     audio.padding = 0
+    audio.step = 0
 }
 
 /// WebM track entries. The output has its own track numbers and UIDs. Put
@@ -372,6 +422,11 @@ priv fn webm_entry(t: WebTrack, l: Line, number: u64) -> std.bytes.Bytes fails {
         if k.steady { mkv.put_number(mut v, 0x9A, 2) }
         let c = std.bytes.Bytes.new()
         if k.matrix != 2 { mkv.put_number(mut c, 0x55B1, k.matrix) }
+        // VP9 can rely on the container to say where its chroma samples sit.
+        for i in 0..2u64 {
+            if t.siting[i] > 2 { fail hand("unknown WebM chroma siting") }
+            if t.siting[i] != 0 { mkv.put_number(mut c, 0x55B7 + i, t.siting[i]) }
+        }
         if k.primaries != 2 { mkv.put_number(mut c, 0x55BB, k.primaries) }
         if k.transfer != 2 { mkv.put_number(mut c, 0x55BA, k.transfer) }
         if k.full is .Some(full) { mkv.put_number(mut c, 0x55B9, if full { 2 } else { 1 }) }
@@ -380,7 +435,7 @@ priv fn webm_entry(t: WebTrack, l: Line, number: u64) -> std.bytes.Bytes fails {
     } else {
         if t.delay != 0 { mkv.put_number(mut e, 0x56AA, t.delay) }
         if t.codec == "A_OPUS" { mkv.put_number(mut e, 0x56BB, 80_000_000) }
-        if t.codec == "A_AAC" { mkv.put_number(mut e, 0x23E383, t.step) }
+        if t.codec == "A_AAC" && t.step != 0 { mkv.put_number(mut e, 0x23E383, t.step) }
         let a = std.bytes.Bytes.new()
         mkv.put_real(mut a, 0xB5, t.rate.to_f64())
         mkv.put_number(mut a, 0x9F, t.channels)
@@ -416,20 +471,24 @@ priv fn webm_tags(mut all: std.bytes.Bytes, tags: Vec<(str, str)>, number: u64, 
 
 /// Read the neighbouring packets together. A file containing two hours of Opus
 /// can have 360,000 packets with only a few hundred bytes apiece.
-priv struct WebBuffer {
+struct WebBuffer {
     from: u64 = 0
     data: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
-priv fn WebBuffer.append_block(mut b: WebBuffer, fd: std.os.Fd, mut c: mkv.Cluster, k: WebBlock, track: u8, padding: u64, duration: u64) needs { std.sys.Fs } fails { Hand, std.sys.IoError } {
-    let size = k.size.to_u64()
-    if k.pos < b.from || k.pos + size > b.from + b.data.len() {
-        b.from = k.pos
+fn WebBuffer.load(mut b: WebBuffer, fd: std.os.Fd, pos: u64, size: u64) -> u64 needs { std.sys.Fs } fails { Hand, std.sys.IoError } {
+    if pos < b.from || pos + size > b.from + b.data.len() {
+        b.from = pos
         b.data.clear()
         let got = std.sys.Fs.read_at(fd, b.from, std.num.max(size, 262144), mut b.data)?
         if got < size { fail hand("an input became shorter while it was read") }
     }
-    let at = k.pos - b.from
+    pos - b.from
+}
+
+priv fn WebBuffer.append_block(mut b: WebBuffer, fd: std.os.Fd, mut c: mkv.Cluster, k: WebBlock, track: u8, padding: u64, duration: u64) needs { std.sys.Fs } fails { Hand, std.sys.IoError } {
+    let size = k.size.to_u64()
+    let at = b.load(fd, k.pos, size)?
     c.add(track, k.time, k.key, b.data.view_range(at, at + size), padding, duration)
 }
 

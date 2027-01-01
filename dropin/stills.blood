@@ -1,0 +1,98 @@
+/// A single sample-preserving filter on an RGB picture. Unlike 4:2:0 film,
+/// neither sizes nor offsets have to be even. Scaling is a separate route.
+namespace dropin
+
+fn picture_filters(mut part: Part) -> (Filters, Option<Node>) fails { Hand } {
+    let .Some(s) = part.take_for("filter", "v") else { return (Filters {}, .None) }
+    if part.take_all("filter").len() != 1 { fail hand("more than one filter option for pictures") }
+    let (name, _) = split_at(s, "=")
+    if name != "crop" && name != "pad" && name != "hflip" && name != "transpose" { return (Filters.read(s)?, .None) }
+    if s.contains(",") || s.contains("'") || s.contains("==") || s.contains(":=") { fail hand("the picture filters '$s'") }
+    let nodes = read_nodes(s)?
+    (Filters {}, .Some(nodes[0].clone()))
+}
+
+/// Crop defaults to the middle, rounded to the nearest integer (ties to even).
+priv fn middle(n: u64) -> u64 { n / 2 + (if n % 4 == 3 { 1 } else { 0 }) }
+
+priv fn border(s: str) -> [u8; 3] fails { Hand } {
+    match s.lower() {
+        "black" => [0, 0, 0], "white" => [255, 255, 255],
+        "red" => [255, 0, 0], "green" => [0, 128, 0], "blue" => [0, 0, 255],
+        x => {
+            let at: u64 = if s.starts_with("0x") { 2 } else if x.starts_with("#") { 1 } else { 0 }
+            if x.len() != at + 6 { fail hand("a frame in the colour $s") }
+            let v = hex_colour(x[at..]) ?? fail hand("a frame in the colour $s")
+            [(v >> 16).to_u8(), ((v >> 8) & 255).to_u8(), (v & 255).to_u8()]
+        }
+    }
+}
+
+priv fn rgb_step(n: Node, s: Sheet) -> Step fails { Hand } {
+    if n.name == "transpose" || n.name == "hflip" {
+        let c = Chain.new(s.w, s.h, s.pixel)
+        c.add([n.clone()])?
+        return c.steps[0]
+    }
+    let cut = n.name == "crop"
+    let v = n.values(if cut { "w|out_w h|out_h x y" } else { "w|width h|height x y color" })?
+    let w = whole_of(v[0].clone() ?? "", "the width")?
+    let h = whole_of(v[1].clone() ?? "", "the height")?
+    if w == 0 || h == 0 || w > 16383 || h > 16383 || w * h > edit.LOGO_PIXELS { fail hand("pictures of ${w}x$h") }
+    let (outer, inner) = if cut { ((s.w, s.h), (w, h)) } else { ((w, h), (s.w, s.h)) }
+    if outer.0 < inner.0 || outer.1 < inner.1 { fail hand("${n.name} to ${w}x$h") }
+    let (dx, dy) = (outer.0 - inner.0, outer.1 - inner.1)
+    let x = if v[2] is .Some(t) { whole_of(t, "the column")? } else if cut { middle(dx) } else { 0 }
+    let y = if v[3] is .Some(t) { whole_of(t, "the row")? } else if cut { middle(dy) } else { 0 }
+    if x > dx || y > dy { fail hand("${n.name} reaches over the edge") }
+    let fill = if cut { [0u8; 3] } else { border(v[4].clone() ?? "black")? }
+    Step { deed: if cut { .Cut } else { .Frame }, w, h, x: x.to_i64(), y: y.to_i64(), fill }
+}
+
+fn move_rgb(n: Node, mut s: Sheet, rgb: [u8]) -> Vec<u8> fails { Hand } {
+    if s.grain != .Rgb { fail hand("${n.name} needs an RGB picture") }
+    let t = rgb_step(n, s)?
+    let out: Vec<u8> = Vec.zeroed_u8(3 * t.w * t.h)
+    if t.deed == .Turn {
+        for y in 0..t.h {
+            for x in 0..t.w {
+                let a = if t.across { t.w - 1 - x } else { x }
+                let b = if t.down { t.h - 1 - y } else { y }
+                let i = 3 * (if t.swap { a * s.w + b } else { b * s.w + a })
+                let j = 3 * (y * t.w + x)
+                for k in 0..3u64 { out[j + k] = rgb[i + k] }
+            }
+        }
+    } else {
+        let pad = t.deed == .Frame
+        if pad {
+            for i in 0..t.w * t.h { for k in 0..3u64 { out[3 * i + k] = t.fill[k] } }
+        }
+        let (w, h) = if pad { (s.w, s.h) } else { (t.w, t.h) }
+        let offset = 3 * (t.y.to_u64() * std.num.max(s.w, t.w) + t.x.to_u64())
+        for y in 0..h {
+            let i = 3 * y * s.w + (if pad { 0 } else { offset })
+            let j = 3 * y * t.w + (if pad { offset } else { 0 })
+            let _ = std.slice.copy_bytes(mut out[j..j + 3 * w], rgb[i..i + 3 * w])
+        }
+    }
+    s.w = t.w
+    s.h = t.h
+    move out
+}
+
+/// JPEG input with one or three full-sized planes, for PNG output only.
+fn Sheet.full_jpeg(s: Sheet) -> bool { s.grain == .Ycc444 || (s.grain == .Gray && s.full) }
+
+/// Only one JPEG with no application data except an initial JFIF header.
+/// In entropy-coded data a literal FF is followed by 00 (T.81, B.1.1.2).
+/// Marker-like bytes inside other segments conservatively cause handoff too.
+fn check_still_jpeg(path: str, d: [u8]) fails { Hand } {
+    if !d.ends_with(b"\xFF\xD9") { fail hand("$path does not end with a JPEG picture") }
+    for i in 2..d.len() - 2 {
+        if d[i] != 255 { continue }
+        let m = d[i + 1]
+        if i == 2 && m == 0xE0 && std.bytes.eq(d[4..11], b"\x00\x10JFIF\0") { continue }
+        if m == 0xD8 || m == 0xD9 || m == 0xC1 || (m >= 0xE0 && m <= 0xEF) { fail hand("$path is not a plain baseline or progressive JPEG picture") }
+    }
+}

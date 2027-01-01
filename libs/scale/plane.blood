@@ -15,8 +15,9 @@ pub struct Work { strip: Strip, rows: Vec<u8>, places: Vec<u64>, flat: Vec<u8>, 
 /// upper luma sample, not between two.
 pub struct Shape { from: (u64, u64), to: (u64, u64), big_from: (u64, u64), big_to: (u64, u64), gap: u64, bits: u64, left: bool = false, top: bool = false }
 
-pub fn Plan.new(s: Shape, f: Filter) -> Plan fails { Bad } {
-    let across = Axis.new(s.from.0, s.to.0, s.big_from.0, s.big_to.0, if s.left { 0.25 } else { 0.5 }, f)?
+pub fn Plan.new(s: Shape, f: Filter, left_input: bool = false) -> Plan fails { Bad } {
+    let x: f64 = if s.left { 0.25 } else { 0.5 }
+    let across = Axis.between(s.from.0, s.to.0, s.big_from.0, s.big_to.0, if left_input { 0.25 } else { x }, x, f)?
     let down = Axis.new(s.from.1, s.to.1, s.big_from.1, s.big_to.1, if s.top { 0.25 } else { 0.5 }, f)?
     let losses = down.losses(across.zeros(16 - s.bits))
     Plan { across: Across.new(move across, s.gap, s.bits)?, down: move down, losses: move losses }

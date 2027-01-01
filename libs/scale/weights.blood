@@ -56,9 +56,14 @@ priv fn common(a: u64, b: u64) -> u64 {
 }
 
 /// Weights for `to` samples made of `from` samples. The whole picture has `big_from` and `big_to` samples in this
-/// direction. Both grids place sample i at i + place in units of their own samples, so `place` is 0.5 for samples in the
-/// middle of their area and 0.25 for halved chroma on the left luma sample.
+/// direction. Sample i lies at i + place in units of its own grid: 0.5 for centred samples, 0.25 for halved
+/// chroma on the left luma sample.
 pub fn Axis.new(from: u64, to: u64, big_from: u64, big_to: u64, place: f64, f: Filter) -> Axis fails { Bad } {
+    Axis.between(from, to, big_from, big_to, place, place, f)?
+}
+
+/// As above, with independent sample positions on the input and output grids.
+fn Axis.between(from: u64, to: u64, big_from: u64, big_to: u64, source: f64, dest: f64, f: Filter) -> Axis fails { Bad } {
     for n in [from, to, big_from, big_to] {
         if n == 0 || n > MOST_SIDE { fail Bad { why: "width and height must be from 1 to $MOST_SIDE" } }
     }
@@ -80,7 +85,7 @@ pub fn Axis.new(from: u64, to: u64, big_from: u64, big_to: u64, place: f64, f: F
             for k in 0..taps { a.weight[j * taps + k] = a.weight[(j - every) * taps + k] }
             continue
         }
-        let at = (j.to_f64() + place) * ratio - place
+        let at = (j.to_f64() + dest) * ratio - source
         let first = std.f64.floor(at - reach).to_i64() + 1
         let sum = 0.0
         for k in 0..taps {

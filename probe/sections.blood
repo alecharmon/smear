@@ -10,7 +10,7 @@ pub fn hand(why: str) -> Hand { Hand { why: why.clone() } }
 @derive(Copy, Eq)
 pub enum Part {
     Packets, Packet, PacketSides, PacketSide,
-    Programs,
+    Programs, StreamGroups,
     Streams, Stream, Disposition, StreamTags, StreamSides, StreamSide,
     Chapters, Chapter, ChapterTags,
     Format, FormatTags,
@@ -22,7 +22,7 @@ pub enum Build { List, Plain, Tags, Side }
 
 pub fn Part.build(p: Part) -> Build {
     match p {
-        .Packets | .PacketSides | .Programs | .Streams | .StreamSides | .Chapters => .List,
+        .Packets | .PacketSides | .Programs | .StreamGroups | .Streams | .StreamSides | .Chapters => .List,
         .StreamTags | .ChapterTags | .FormatTags => .Tags,
         .PacketSide | .StreamSide => .Side,
         _ => .Plain,
@@ -31,7 +31,8 @@ pub fn Part.build(p: Part) -> Build {
 
 pub fn Part.name(p: Part) -> str {
     match p {
-        .Packets => "packets", .Packet => "packet", .Programs => "programs", .Streams => "streams", .Stream => "stream", .Disposition => "disposition",
+        .Packets => "packets", .Packet => "packet", .Programs => "programs", .StreamGroups => "stream_groups",
+        .Streams => "streams", .Stream => "stream", .Disposition => "disposition",
         .Chapters => "chapters", .Chapter => "chapter", .Format => "format",
         .StreamTags | .ChapterTags | .FormatTags => "tags",
         .PacketSides | .StreamSides => "side_data_list",
@@ -50,6 +51,11 @@ pub struct Want {
 pub fn Want.has(w: Want, name: str) -> bool { w.all || w.names.contains(name) || w.names.contains(name.lower()) }
 
 pub struct Wants {
+    /// Use the 6.1 layout unless a recognized ffprobe needs the newer fields.
+    pub layout: Layout = .Six
+    /// Shared section names in -show_entries, unlike -show_streams.
+    pub shared_stream: bool = false
+    pub shared_disposition: bool = false
     pub packet: Want = Want {}
     pub packet_side: Want = Want {}
     pub programs: bool = false
@@ -127,8 +133,7 @@ pub fn Wants.read(mut w: Wants, list: str) fails { Hand } {
         match name {
             "packet" | "format" | "chapter" => { if whole { w.whole(name) } else { match name { "packet" => only(mut w.packet, names), "format" => only(mut w.format, names), _ => only(mut w.chapter, names) } } }
             "stream" => {
-                // The streams of programs have the same name. There are no programs in the files that are read here, but their empty list shows.
-                if whole || !names.is_empty() { w.programs = true }
+                if whole || !names.is_empty() { w.shared_stream = true }
                 if whole { w.whole(name) } else { only(mut w.stream, names) }
             }
             "stream_tags" => if whole { everything(mut w.stream_tags) } else { only(mut w.stream_tags, names) }
@@ -136,7 +141,7 @@ pub fn Wants.read(mut w: Wants, list: str) fails { Hand } {
             "chapter_tags" => if whole { everything(mut w.chapter_tags) } else { only(mut w.chapter_tags, names) }
             "stream_disposition" => if whole { everything(mut w.disposition) } else { only(mut w.disposition, names) }
             "disposition" => {
-                if whole || !names.is_empty() { w.programs = true }
+                if whole || !names.is_empty() { w.shared_disposition = true }
                 if whole { everything(mut w.disposition) } else { only(mut w.disposition, names) }
             }
             "stream_side_data" => if whole { everything(mut w.stream_side) } else { only(mut w.stream_side, names) }

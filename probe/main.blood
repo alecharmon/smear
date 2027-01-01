@@ -55,8 +55,11 @@ priv fn prepare(s: Setting, args: Vec<std.bytes.Bytes>) -> Ask needs { std.sys.E
     let words: Vec<str> = []
     for a in args { words.push(a.to_str() catch { _ => fail hand("a word of the command is not UTF-8") }) }
     let a = Ask.read(words)?
-    // The entries differ from version to version, so what is written here has to be what the installed one writes.
-    if s.wish != .Ours { if find_other(s) is .Some(path) { if !is_six(path) { fail hand("$path is not ffprobe 6.1, whose output is written here") } } }
+    if s.wish != .Ours {
+        if locate(s, .ReadLayout) is .Some((_, layout)) {
+            a.use_layout(layout)?
+        }
+    }
     a
 }
 
@@ -96,7 +99,9 @@ priv fn look(a: Ask) -> Report needs { std.sys.Fs } fails { Hand } {
     if d.len() < 16 { fail hand("$path is very short") }
     let name = a.named ?? a.input
     let r = if std.bytes.eq(d[4..8], b"ftyp") {
-        report_of_movie(name, fd, a.wants.packets())?
+        report_of_movie(name, fd, a.wants.packets(), a.wants.layout != .Six)?
+    } else if a.wants.layout != .Six {
+        fail hand("this ffprobe layout needs an ordinary MP4, MOV or M4A file")
     } else if std.bytes.load_u32_be(d, 0) == 0x1A45DFA3 {
         report_of_matroska(name, fd, a.wants, a.count)?
     } else if std.bytes.eq(d[..4], b"RIFF") && std.bytes.eq(d[8..12], b"WAVE") {

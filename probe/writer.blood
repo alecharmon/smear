@@ -87,6 +87,10 @@ pub struct Writer {
     paths: Vec<u64> = []
     /// compact: what stands in front of a name, such as `tag:`.
     front: str = ""
+    /// In 9.1 CSV, only printed values (including the section name)
+    /// cause a separator before the next value, not empty subsections.
+    by_value: bool = false
+    separator: bool = false
     /// xml: the first tag of the part is not closed yet.
     loose: bool = false
 }
@@ -95,7 +99,8 @@ pub fn Writer.new(s: Style) -> Writer { Writer { s, out: std.bytes.Bytes.new() }
 
 priv fn Writer.indent(mut w: Writer, n: u64) { for _ in 0..n { w.out.push_str("    ") } }
 
-pub fn Writer.begin(mut w: Writer) {
+pub fn Writer.begin(mut w: Writer, layout: Layout = .Six) {
+    w.by_value = layout == .NineOne && w.s.form == .Csv
     w.levels.push(Level { part: .None })
     match w.s.form {
         .Json => w.out.push_str("{\n"),
@@ -134,9 +139,10 @@ pub fn Writer.open(mut w: Writer, p: Part, side: str = "") {
         .Compact | .Csv => {
             if p == .Packet || p == .Stream || p == .Chapter || p == .Format {
                 w.front = ""
+                w.separator = !w.s.open
                 if !w.s.open {
                     w.out.push_str(name)
-                    w.out.push_byte(w.s.mark)
+                    if !w.by_value { w.out.push_byte(w.s.mark) }
                 }
             } else if build == .Tags { w.front = "tag:" } else if p == .Disposition { w.front = "disposition:" } else if build == .Side { w.front = "side_datum/${plain_word(side)}:" }
         }
@@ -297,7 +303,10 @@ pub fn Writer.put(mut w: Writer, f: Field) {
         }
         .Compact | .Csv => {
             // Side data has written its mark already. In front of the first tag there is one if anything was opened or written before.
-            if !first || ((build == .Tags || p == .Disposition) && w.levels[top - 1].count > 1) { w.out.push_byte(w.s.mark) }
+            if w.by_value {
+                if w.separator { w.out.push_byte(w.s.mark) }
+                w.separator = true
+            } else if !first || ((build == .Tags || p == .Disposition) && w.levels[top - 1].count > 1) { w.out.push_byte(w.s.mark) }
             if !w.s.bare {
                 w.out.push_str(w.front)
                 w.out.push_str(f.key)

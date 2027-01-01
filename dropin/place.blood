@@ -51,14 +51,14 @@ pub fn Place.of(name: str, over: Option<bool>) -> Place needs { std.sys.Fs, drop
     if !is_plain(name) { fail hand("the output $name is not a plain file") }
     let (folder, leaf) = split_path(name)
     if leaf == "" || leaf == "." || leaf == ".." || leaf.len() > 200 { fail hand("the output $name is not a plain file") }
+    let where = if folder == "" { "." } else { folder.clone() }
     let there = try std.sys.Fs.stat(name)
     if there is .Ok(s) {
         // Without -y ffmpeg asks, and with -n it stops.
         if over != .Some(true) { fail hand("the output $name exists already") }
         if s.kind != .File || s.nlink != 1 || s.mode.to_u32() & 0o7777 != 0o666 & (0o777 ^ dropin.system.mask()) { fail hand("the output $name is a link or has rights of its own") }
-        if !dropin.system.is_mine(name) { fail hand("the output $name has a different owner, group or special attributes") }
+        if !dropin.system.is_mine(name, where) { fail hand("the output $name has a different owner, group or special attributes") }
     }
-    let where = if folder == "" { "." } else { folder.clone() }
     let s = std.sys.Fs.stat(where) catch { _ => fail hand("the folder of $name cannot be read") }
     if s.kind != .Dir { if !(std.sys.Fs.exists("$where/.") ?? false) { fail hand("the folder of $name is not there") } }
     Place { name: name.clone(), temp: "$folder.$leaf.smear-${std.os.current_pid()}" }

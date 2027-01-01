@@ -1,4 +1,4 @@
-/// What is known about a file, and how it becomes the parts and entries of the output. The order is that of ffprobe 6.1.
+/// The entries in a report. The default field order follows ffprobe 6.1.
 namespace probe
 
 @derive(Copy, Eq)
@@ -16,6 +16,7 @@ pub struct Stream {
     pub looks: Looks = Looks {}
     /// The bytes that tell the length of a unit, for H.264.
     pub counted: u64 = 0
+    pub avc_code: u64 = 0
     pub unit: u64 = 0
     pub rate: u64 = 0
     pub channels: u64 = 0
@@ -139,15 +140,22 @@ fn shape_of(s: Stream) -> Rate {
 priv fn place_word(k: Looks) -> str { if k.place is .Some(p) { if p < 6 { PLACES[p].clone() } else { "unspecified" } } else { "unspecified" } }
 
 /// All entries of a stream in their order.
-fn Stream.fields(s: Stream, index: u64, k: Look) -> Vec<Field> fails { Hand } {
+fn Stream.fields(s: Stream, index: u64, k: Look, layout: Layout) -> Vec<Field> fails { Hand } {
+    let modern = layout != .Six
     let f: Vec<Field> = []
     f.push(count("index", index))
     f.push(text("codec_name", s.codec))
     f.push(text("codec_long_name", long_name(s.codec)?))
     f.push(word("profile", s.profile, s.profile != "unknown"))
+    // 9.1 moved level beside profile. AAC-LC has no known level: the
+    // default and CSV writers print the sentinel, JSON omits it.
+    if layout == .NineOne {
+        if s.kind == .Video { f.push(number("level", s.looks.level)) } else { f.push(word("level", "-99", false)) }
+    }
     f.push(text("codec_type", match s.kind { .Video => "video", .Audio => "audio", .Text => "subtitle", .Data => "data" }))
     f.push(text("codec_tag_string", short_name(s.tag)))
     f.push(text("codec_tag", "0x${hex(std.bytes.load_u32_le(s.tag, 0).to_u64(), 4, false)}"))
+    if modern { f.push(text("mime_codec_string", s.mime_nine()?)) }
     if s.kind == .Video {
         let l = s.looks
         f.push(count("width", s.width))
@@ -155,8 +163,10 @@ fn Stream.fields(s: Stream, index: u64, k: Look) -> Vec<Field> fails { Hand } {
         let (a, b) = l.coded ?? (s.width, s.height)
         f.push(count("coded_width", a))
         f.push(count("coded_height", b))
-        f.push(count("closed_captions", 0))
-        f.push(count("film_grain", 0))
+        if !modern {
+            f.push(count("closed_captions", 0))
+            f.push(count("film_grain", 0))
+        }
         f.push(count("has_b_frames", l.waiting ?? 0))
         if l.across > 0 && l.down > 0 {
             let d = shape_of(s)
@@ -167,12 +177,12 @@ fn Stream.fields(s: Stream, index: u64, k: Look) -> Vec<Field> fails { Hand } {
             f.push(nothing("display_aspect_ratio"))
         }
         f.push(text("pix_fmt", l.samples))
-        f.push(number("level", l.level))
+        if layout != .NineOne { f.push(number("level", l.level)) }
         f.push(if l.full is .Some(x) { text("color_range", if x { "pc" } else { "tv" }) } else { word("color_range", "unknown", false) })
         for (key, kind, code) in [("color_space", 0u64, l.matrix), ("color_transfer", 2, l.transfer), ("color_primaries", 1, l.primaries)] { f.push(word(key, colour_name(kind, code)?, code != 2)) }
         f.push(word("chroma_location", place_word(l), l.place is .Some(_)))
         f.push(word("field_order", if s.whole { "progressive" } else { "unknown" }, s.whole))
-        f.push(count("refs", 1))
+        if !modern { f.push(count("refs", 1)) }
         if s.codec == "h264" && s.counted > 0 {
             f.push(text("is_avc", "true"))
             f.push(text("nal_length_size", "${s.counted}"))
@@ -184,6 +194,8 @@ fn Stream.fields(s: Stream, index: u64, k: Look) -> Vec<Field> fails { Hand } {
         f.push(word("channel_layout", s.layout, s.layout != "unknown"))
         f.push(count("bits_per_sample", s.bits))
         f.push(count("initial_padding", s.padding))
+        // One AAC-LC frame, even when the track has no priming edit.
+        if layout == .NineOne { f.push(count("seek_preroll", 1024)) }
     } else if s.kind == .Text {
         f.push(nothing("width"))
         f.push(nothing("height"))
@@ -207,11 +219,12 @@ fn Stream.fields(s: Stream, index: u64, k: Look) -> Vec<Field> fails { Hand } {
     f
 }
 
-priv fn Report.entries(r: Report, k: Look) -> Vec<Field> {
+priv fn Report.entries(r: Report, k: Look, modern: bool) -> Vec<Field> {
     let f: Vec<Field> = []
     f.push(text("filename", r.name))
     f.push(count("nb_streams", r.streams.len()))
     f.push(count("nb_programs", 0))
+    if modern { f.push(count("nb_stream_groups", 0)) }
     f.push(text("format_name", r.format))
     f.push(text("format_long_name", r.format_long))
     let u = Rate { n: 1, per: 1_000_000 }
@@ -234,6 +247,7 @@ priv fn Writer.tags(mut w: Writer, p: Part, tags: Vec<(str, str)>, want: Want) {
 
 /// Looks for entries that are wanted and not certain. Nothing has been written yet.
 pub fn Report.check(r: Report, w: Wants, picked: Vec<u64>, counted: bool, k: Look) fails { Hand } {
+    if w.layout != .Six { r.for_modern(w, picked)? }
     // The order of packets depends on all streams, unless only one is wanted.
     if counted || w.packets() { for i in 0..r.streams.len() { if r.streams[i].vague != "" && (picked.len() != 1 || picked[0] == i) { fail hand(r.streams[i].vague) } } }
     if r.bare && (w.formats() || w.chapters()) { fail hand("of pictures only the size is told here") }
@@ -248,14 +262,14 @@ pub fn Report.check(r: Report, w: Wants, picked: Vec<u64>, counted: bool, k: Loo
                 for x in w.stream.names { if !r.streams[i].known.contains(x) { fail hand("of pictures only the size is told here") } }
             }
             for (key, why) in r.streams[i].doubts { if w.stream.on && w.stream.has(key) { fail hand(why) } }
-            let _ = r.streams[i].fields(i, k)?
+            let _ = r.streams[i].fields(i, k, w.layout)?
         }
     }
 }
 
 /// Where the text goes: what is ready is passed on now and then, so that long lists do not fill the memory. A number other than zero is that of the error.
 pub fn Report.write(r: Report, mut w: Writer, wants: Wants, picked: Vec<u64>, k: Look, flush: (mut std.bytes.Bytes) -> bool from { flush }) -> bool {
-    w.begin()
+    w.begin(wants.layout)
     if wants.packets() {
         w.open(.Packets)
         for p in r.packets {
@@ -265,8 +279,15 @@ pub fn Report.write(r: Report, mut w: Writer, wants: Wants, picked: Vec<u64>, k:
         }
         w.close()
     }
-    if wants.programs {
+    // 9.1 no longer selects program and group streams by the name
+    // "stream". The shared "disposition" still selects stream groups.
+    let shared = wants.shared_stream || wants.shared_disposition
+    if wants.programs || (shared && (wants.layout == .Six || wants.layout == .Nine)) {
         w.open(.Programs)
+        w.close()
+    }
+    if (wants.layout == .Nine && shared) || (wants.layout == .NineOne && wants.shared_disposition) {
+        w.open(.StreamGroups)
         w.close()
     }
     if wants.streams() {
@@ -274,10 +295,11 @@ pub fn Report.write(r: Report, mut w: Writer, wants: Wants, picked: Vec<u64>, k:
         for i in picked {
             let s = r.streams[i]
             w.open(.Stream)
-            w.some(s.fields(i, k) ?? [], wants.stream)
+            w.some(s.fields(i, k, wants.layout) ?? [], wants.stream)
             if wants.disposition.on {
                 w.open(.Disposition)
                 for j in 0..MARKS.len() { if wants.disposition.has(MARKS[j]) { w.put(count(MARKS[j], if (j == 0 && s.main) || (j == 6 && s.forced) { 1 } else { 0 })) } }
+                if wants.layout != .Six && wants.disposition.has("multilayer") { w.put(count("multilayer", 0)) }
                 w.close()
             }
             w.tags(.StreamTags, s.tags, wants.stream_tags)
@@ -310,7 +332,7 @@ pub fn Report.write(r: Report, mut w: Writer, wants: Wants, picked: Vec<u64>, k:
     }
     if wants.formats() {
         w.open(.Format)
-        w.some(r.entries(k), wants.format)
+        w.some(r.entries(k, wants.layout != .Six), wants.format)
         w.tags(.FormatTags, r.tags, wants.format_tags)
         w.close()
     }

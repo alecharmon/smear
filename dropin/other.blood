@@ -61,52 +61,62 @@ pub fn find_other(s: Setting) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     .None
 }
 
-/// Older releases decode complete AAC packets and shift the muxing timeline
-/// past a negative start. Inspect the installed binary without starting another
-/// process. Use the modern edit-list behavior when running standalone.
-fn older_avformat() -> bool needs { std.sys.Env, std.sys.Fs } {
-    let .Some(path) = find_other(Setting.read()) else { return false }
-    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return false }
-    if info.len > LARGEST { return false }
-    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { _ => return false }
-    let whole = legacy_aac(map.view_of())
+/// FFmpeg 6 and 7 use a different AAC priming convention. In 9.1 the
+/// Matroska reader rounds default durations to the nearest timecode tick.
+@derive(Copy, Eq)
+enum MuxTime { Legacy, Truncate, Nearest }
+
+/// Keep the standalone clock when the installed program cannot be identified.
+fn installed_timing() -> MuxTime needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = find_other(Setting.read()) else { return .Truncate }
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return .Truncate }
+    if info.len > LARGEST { return .Truncate }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { _ => return .Truncate }
+    let timing = mux_timing(map.view_of())
     std.ReadMap.close(move map) ?? ()
-    whole
+    timing
 }
 
+fn older_avformat() -> bool needs { std.sys.Env, std.sys.Fs } { installed_timing() == .Legacy }
 fn whole_aac_packet() -> bool needs { std.sys.Env, std.sys.Fs } { older_avformat() }
 
-/// Match only the full library name or the beginning of a static version banner.
+/// A bare version string can also name a channel layout. Match the
+/// release in a static FFmpeg banner or next to the version format.
 @inline
-priv fn old_muxer_at(d: [u8]) -> bool {
-    std.bytes.starts_with(d, b"libavformat.so.60") || std.bytes.starts_with(d, b"libavformat.60.dylib") ||
-    std.bytes.starts_with(d, b"libavformat.so.61") || std.bytes.starts_with(d, b"libavformat.61.dylib") ||
-    std.bytes.starts_with(d, b"FFmpeg version 6.") || std.bytes.starts_with(d, b"FFmpeg version 7.")
+priv fn timing_at(d: [u8]) -> Option<MuxTime> {
+    if std.bytes.starts_with(d, b"libavformat.so.60") || std.bytes.starts_with(d, b"libavformat.60.dylib") ||
+       std.bytes.starts_with(d, b"libavformat.so.61") || std.bytes.starts_with(d, b"libavformat.61.dylib") ||
+       std.bytes.starts_with(d, b"FFmpeg version 6.") || std.bytes.starts_with(d, b"FFmpeg version 7.") { return .Some(.Legacy) }
+    if std.bytes.starts_with(d, b"FFmpeg version 9.1\x00") || std.bytes.starts_with(d, b"%s version %s\x009.1\x00") {
+        return .Some(.Nearest)
+    }
+    .None
 }
 
-/// Native remuxing and audio conversion both need to know how to handle
-/// priming. Scan the installed executable once for the two possible prefixes.
-fn legacy_aac(d: [u8]) -> bool {
+/// Scan once for all three prefixes without executing the installed program.
+fn mux_timing(d: [u8]) -> MuxTime {
     let i: u64 = 0
     let a = std.simd.u8x32.splat('l')
     let b = std.simd.u8x32.splat('i')
     let f = std.simd.u8x32.splat('F')
+    let p = std.simd.u8x32.splat('%')
+    let s = std.simd.u8x32.splat('s')
     while i + 33 <= d.len() {
         let front = std.simd.u8x32.load(d, i)
         let next = std.simd.u8x32.load(d, i + 1)
-        let hits = (((front == a) & (next == b)) | ((front == f) & (next == f))).bitmask()
+        let hits = (((front == a) & (next == b)) | ((front == f) & (next == f)) | ((front == p) & (next == s))).bitmask()
         while hits != 0 {
             let at = i + hits.trailing_zeros().to_u64()
-            if old_muxer_at(d[at..]) { return true }
+            if timing_at(d[at..]) is .Some(clock) { return clock }
             hits &= hits - 1
         }
         i += 32
     }
     while i < d.len() {
-        if old_muxer_at(d[i..]) { return true }
+        if timing_at(d[i..]) is .Some(clock) { return clock }
         i += 1
     }
-    false
+    .Truncate
 }
 
 /// Lets ffmpeg do the job. Only comes back when there is no ffmpeg, with the exit status for that: 127, as a shell has it.

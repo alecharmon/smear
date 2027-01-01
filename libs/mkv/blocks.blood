@@ -9,10 +9,13 @@ fn read_cluster(mut f: File, mut w: Window, fd: std.os.Fd, e: Element, end: u64)
     let time: Option<u64> = .None
     while at < stop {
         let .Some(x) = w.element(fd, at)? else { return pass_damage(mut f, mut w, fd, at, end)? }
-        if is_top(x.id) || x.id == EBML || x.id == SEGMENT { return at }
+        if is_top(x.id) || x.id == EBML || x.id == SEGMENT {
+            if f.wish == .Webm && whole { f.incomplete = true }
+            return at
+        }
         if !x.fits(stop) { return pass_damage(mut f, mut w, fd, at, end)? }
         if x.id == 0xE7 {
-            if x.size > 8 { return pass_damage(mut f, mut w, fd, at, end)? }
+            if x.size > 8 || (f.wish == .Webm && time is .Some(_)) { return pass_damage(mut f, mut w, fd, at, end)? }
             time = .Some(w.number(fd, x)?)
         } else if x.id == 0xA3 || x.id == 0xA0 {
             let .Some(now) = time else { return pass_damage(mut f, mut w, fd, at, end)? }
@@ -22,6 +25,10 @@ fn read_cluster(mut f: File, mut w: Window, fd: std.os.Fd, e: Element, end: u64)
             } else if !read_group(mut f, mut w, fd, x, now)? {
                 count_damage(mut f, x.end() - at)
             }
+        } else if f.wish == .Webm && x.id != VOID && x.id != CRC && x.id != 0xA7 && x.id != 0xAB {
+            // Apart from Position and PrevSize, don't skip something
+            // that could be a damaged or unsupported block.
+            count_damage(mut f, x.end() - at)
         }
         at = x.end()
     }
@@ -62,11 +69,12 @@ fn read_group(mut f: File, mut w: Window, fd: std.os.Fd, e: Element, time: u64) 
         // The block, how long it lasts, what it leans on, what to drop at its end, and room.
         if x.id != 0xA1 && x.id != 0x9B && x.id != 0xFB && x.id != 0x75A2 && x.id != 0xEC { f.beside = true }
         if f.wish == .Webm {
-            // Reproduce the final Opus block's padding and duration. Other groups
+            // Reproduce the final sound block's padding and duration. Other groups
             // can carry references, new codec settings or additions such as alpha.
             if x.id == 0xA1 {
                 if b.at != 0 { return false }
-            } else if (x.id != 0x9B && x.id != 0x75A2) || x.size > 8 { return false }
+            } else if (x.id != 0x9B && x.id != 0x75A2) || x.size > 8 || x.size == 0 ||
+                      (x.id == 0x9B && b.timed) || (x.id == 0x75A2 && b.padding != 0) { return false }
         }
         if x.id == 0xA1 {
             b.at = x.at
@@ -81,7 +89,10 @@ fn read_group(mut f: File, mut w: Window, fd: std.os.Fd, e: Element, time: u64) 
             if x.id == 0x9B {
                 b.length = uint(w.bytes, y)?
                 b.timed = true
-            } else { b.padding = sint(w.bytes, y)? }
+            } else {
+                b.padding = sint(w.bytes, y)?
+                if f.wish == .Webm && b.padding <= 0 { return false }
+            }
         } else if x.id == 0x75A1 && (f.wish == .Convertible || f.wish == .Titles) {
             b.more = find_addition(mut w, fd, x)?
         }
@@ -193,7 +204,13 @@ fn add_block(mut f: File, mut w: Window, fd: std.os.Fd, b: Block) -> bool needs 
         // A single visible packet with no lacing. Only the last block can
         // have a duration or padding that differs from the track default.
         if flags & 0x7F != 0 || at == b.at + b.size || t.drop_end != 0 { return false }
-        if !b.simple && (t.codec != .Opus || b.padding <= 0 || b.padding > 120_000_000 || b.length > 120) { return false }
+        let aac = f.aac_padding && t.codec == .Aac
+        // AAC may end with just a BlockDuration. This is presentation
+        // metadata, not a sample count to discard. In either case it must be last.
+        if aac && t.last_length != 0 { return false }
+        let duration_only = aac && b.timed && b.length > 0 && b.padding == 0
+        if !b.simple && !duration_only && ((t.codec != .Opus && !aac) || b.padding <= 0 || b.padding > 120_000_000) { return false }
+        if !b.simple && b.length > 120 { return false }
     }
     let words = takes_words(f, i)
     if f.wish == .Titles && !words {

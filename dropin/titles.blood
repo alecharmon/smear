@@ -83,7 +83,7 @@ fn bits_of(text: str, web: bool) -> Vec<Bit> fails { Hand } {
     out
 }
 
-priv fn hex_colour(s: str) -> Option<u64> {
+fn hex_colour(s: str) -> Option<u64> {
     let v: u64 = 0
     let b: [u8] = s
     for c in b { v = v * 16 + (if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }).to_u64() }

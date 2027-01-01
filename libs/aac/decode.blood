@@ -29,7 +29,7 @@ pub struct Song {
 }
 
 /// Reads the decoder settings: two bytes or more (14496-3, 1.6.2).
-priv fn read_settings(b: [u8]) -> (u64, u64) fails { Refused } {
+pub fn read_settings(b: [u8], surround: bool = false) -> (u64, u64) fails { Refused } {
     let bits: u64 = 0
     // Up to eight bytes are enough for all that is looked at.
     for i in 0..8u64 { bits = bits << 8 | (if i < b.len() { b[i].to_u64() } else { 0 }) }
@@ -40,9 +40,10 @@ priv fn read_settings(b: [u8]) -> (u64, u64) fails { Refused } {
     let rate = bits >> 55 & 15
     if rate > 11 { fail Refused { why: "a sampling rate outside the list of the standard is not supported" } }
     let channels = bits >> 51 & 15
-    if channels > 2 { fail Refused { why: "the channel setting is $channels; 1 and 2 are supported" } }
+    if channels > 2 && !(surround && channels == 6) { fail Refused { why: "the channel setting is $channels; 1 and 2 are supported" } }
     if bits >> 50 & 1 == 1 { fail Refused { why: "frames of 960 samples are not supported" } }
     if bits >> 49 & 1 == 1 { fail Refused { why: "a second layer of sound is not supported" } }
+    if channels == 6 && bits >> 48 & 1 != 0 { fail Refused { why: "extended 5.1 settings are not supported" } }
     if channels == 0 {
         // The channels are listed behind these two bytes.
         let d = b.to_vec()
@@ -79,7 +80,7 @@ priv fn descriptor(d: [u8], at: u64, end: u64) -> (u64, u64, u64) fails { Refuse
 }
 
 /// Finds the decoder settings in the sample entry of a track.
-priv fn find_settings(m: mp4.Movie, t: mp4.Track) -> (u64, u64) fails { Refused } {
+priv fn find_settings(m: mp4.Movie, t: mp4.Track, surround: bool) -> (u64, u64) fails { Refused } {
     let d = m.head.view_of()
     let entry = mp4.find_atom(d, mp4.Span { at: t.entries.at + 8, len: less(t.entries.len, 8) }, mp4.tag("mp4a"))
     let .Some(e) = entry else { fail Refused { why: "the sound is '${t.codec}', not AAC" } }
@@ -100,7 +101,7 @@ priv fn find_settings(m: mp4.Movie, t: mp4.Track) -> (u64, u64) fails { Refused 
     if object != 0x40 && object != 0x67 { fail Refused { why: "the sound is of the kind 0x${hex(object)}; only AAC-LC is supported" } }
     let (last, a, z) = descriptor(d, from + 13, to)?
     if last != 5 { fail Refused { why: "the decoder settings in the file are cut off" } }
-    read_settings(d[a..z])?
+    read_settings(d[a..z], surround)?
 }
 
 priv fn hex(x: u64) -> str {
@@ -120,8 +121,15 @@ pub fn read_song(m: mp4.Movie) -> Song fails { Refused, mp4.Bad } {
 
 /// The same for a track that the caller chose.
 pub fn read_track(m: mp4.Movie, track: u64) -> Song fails { Refused, mp4.Bad } {
+    read_index(m, track, false)?
+}
+
+/// Only the WAV decoder can use a 5.1 index. The encoder and other callers still get at most two channels.
+fn read_index(m: mp4.Movie, track: u64, wav: bool) -> Song fails { Refused, mp4.Bad } {
+    if track >= m.tracks.len() || m.tracks[track].handler != mp4.AUDIO { fail Refused { why: "there is no such sound track" } }
     let t = m.tracks[track]
-    let (rate_index, channels) = find_settings(m, t)?
+    if wav && mp4.sample_entries(m, track)?.len() != 1 { fail Refused { why: "the track changes its sound settings" } }
+    let (rate_index, channels) = find_settings(m, t, wav)?
     let rate = RATES[rate_index]
     let count = mp4.count(m, track)
     if count == 0 { fail Refused { why: "the sound has no packets" } }
@@ -131,6 +139,7 @@ pub fn read_track(m: mp4.Movie, track: u64) -> Song fails { Refused, mp4.Bad } {
     let start: i64 = 0
     let last_ticks: u64 = 0
     while walk.next(m)? is .Some(x) {
+        if wav && x.entry != 1 { fail Refused { why: "a packet uses unknown sound settings" } }
         last_ticks = x.duration
         if s.place.is_empty() { start = x.pts }
         if x.size == 0 || x.size > MOST_PACKET { fail Refused { why: "packet ${s.place.len()} has ${x.size} bytes" } }
@@ -325,6 +334,31 @@ fn put_float_frame(sound: [f32], channels: u64, mut out: [u8]) {
     }
 }
 
+/// ISO/IEC 14496-3, channelConfiguration 6: centre, front pair, back pair, LFE.
+const SURROUND: [(u64, u64, u64); 4] = [(0, 0, 2), (1, 0, 0), (1, 1, 4), (3, 0, 3)]
+
+/// Synthesize each element into its WAV planes (FL FR FC LFE BL BR), with a separate overlap per speaker.
+priv fn play_packet(k: Desk, channels: u64, at: u64, size: u64, number: u64, first: bool, mut w: Player) -> Wrong {
+    if channels != 1 && channels != 2 && channels != 6 { return .Channels }
+    let r = Reader { at: at * 8, end: (at + size) * 8, wrong: .Nothing }
+    let seed = (number % 4294967291).to_u32()
+    let _ = dice(mut seed)
+    if first { for c in 0..channels { for n in 0..FRAME { w.tails[c].half[n] = 0.0 } } }
+    for i in 0..(if channels == 6 { 4u64 } else { 1u64 }) {
+        let (id, tag, c) = if channels == 6 { SURROUND[i] } else { (channels - 1, 0u64, 0u64) }
+        let wrong = read_element(w.raw, at, mut r, k.t, k.g, channels, id, tag, mut seed, mut w.pair)
+        if wrong != .Nothing { return wrong }
+        // The shape of the first window's first half is that of its second half.
+        if number == 0 { w.tails[c].form = w.pair.a.form }
+        backward(k.turns, w.pair.a.line, w.pair.a.sequence, w.pair.a.form, mut w.room, mut w.tails[c], mut w.sound.items.slice_mut(c * FRAME, (c + 1) * FRAME))
+        if id == 1 {
+            if number == 0 { w.tails[c + 1].form = w.pair.b.form }
+            backward(k.turns, w.pair.b.line, w.pair.b.sequence, w.pair.b.form, mut w.room, mut w.tails[c + 1], mut w.sound.items.slice_mut((c + 1) * FRAME, (c + 2) * FRAME))
+        }
+    }
+    read_element(w.raw, at, mut r, k.t, k.g, channels, 7, 0, mut seed, mut w.pair)
+}
+
 /// Decodes a stretch of packets and writes those of its samples that are heard. Returns false when it cannot go on.
 pub fn play(k: Desk, s: Song, fd: std.os.Fd, output: std.os.Fd, head: u64, stretch: u64, mut w: Player) -> bool needs { std.sys.Fs } {
     let first = stretch * STRETCH
@@ -338,20 +372,12 @@ pub fn play(k: Desk, s: Song, fd: std.os.Fd, output: std.os.Fd, head: u64, stret
     let bytes = FRAME * frame
     w.made.resize((last - first) * bytes, 0)
     for i in from..last {
-        let wrong = read_packet(w.raw, at[i - from], s.size[i].to_u64(), i, k.t, k.g, s.channels, mut w.pair)
+        let wrong = play_packet(k, s.channels, at[i - from], s.size[i].to_u64(), i, i == from, mut w)
         if wrong != .Nothing {
             w.fault = i
             w.wrong = wrong
             return false
         }
-        // The shape of the first window's first half is that of its second half.
-        if i == 0 {
-            w.tails[0].form = w.pair.a.form
-            if s.channels == 2 { w.tails[1].form = w.pair.b.form }
-        }
-        if i == from { for c in 0..s.channels { for n in 0..FRAME { w.tails[c].half[n] = 0.0 } } }
-        backward(k.turns, w.pair.a.line, w.pair.a.sequence, w.pair.a.form, mut w.room, mut w.tails[0], mut w.sound.items.slice_mut(0, FRAME))
-        if s.channels == 2 { backward(k.turns, w.pair.b.line, w.pair.b.sequence, w.pair.b.form, mut w.room, mut w.tails[1], mut w.sound.items.slice_mut(FRAME, 2 * FRAME)) }
         if i >= first {
             let off = (i - first) * bytes
             if k.floating { put_float_frame(w.sound, s.channels, mut w.made.slice_mut(off, off + bytes)) }

@@ -16,8 +16,35 @@ directory to leave the rest of your shell unchanged.
 )
 ```
 
-The FFmpeg-compatible command handles supported merges. Other processing
-steps can still require FFmpeg. A separate ffprobe handles inspection.
+To extract audio, add `-x --audio-format opus` before `"$URL"`. Keep
+FFmpeg available for unsupported jobs and ffprobe for inspection.
+
+## Extract an existing Opus track
+
+When the input already contains Opus, yt-dlp can copy the audio packets
+without re-encoding them. To run that step directly, put the options
+before the output filename.
+
+```sh
+SMEAR_SAY=1 smear -i video.webm -vn -acodec copy -movflags +faststart audio.opus
+SMEAR_SAY=1 smear -i voice.opus -acodec copy voice-copy.opus
+```
+
+The message `smear: done by smear: copied` confirms that smear did the
+copy. The Opus container ignores the `+faststart` flag that yt-dlp adds.
+
+Smear can copy a whole mono or stereo Opus track from WebM with optional
+VP8, VP9 or AV1 video, or from a single Ogg Opus stream. It keeps the
+Opus header, including gain and pre-skip, and uses WebM’s final padding
+to preserve the original sample count. WebM comments are limited to
+title and language. Multiple audio tracks, cuts, gaps and unsupported
+layouts go to FFmpeg.
+
+If the source contains AAC, making an Opus file requires an encode.
+Smear uses FFmpeg by default when it is installed. See
+[routing options](dropin.md#check-the-route) to opt into the native encoder.
+
+## Merge video and audio
 
 To merge downloaded video and audio directly, select a compatible container.
 

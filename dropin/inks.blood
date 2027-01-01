@@ -28,6 +28,7 @@ pub struct Plan {
     /// Primaries, transfer and matrix by ITU-T H.273, 2 is unknown; and whether samples use the full range.
     pub codes: [u8; 3] = [2; 3]
     pub full: bool = false
+    pub centred: bool = false
     pub pixel: [u64; 2] = [0; 2]
     pub threads: u64 = 1
 }
@@ -167,6 +168,7 @@ priv fn Plan.run_h264(p: Plan, t: Tray, mut pot: Pot) needs { std.sys.Fs, std.ta
     } catch { h264enc.Bad { why } => fail hand_of(why) }
     shape.colour = if p.codes == [2u8; 3] { .Unknown } else { .Codes(p.codes[0], p.codes[1], p.codes[2]) }
     shape.full_range = p.full
+    shape.centred = p.centred
     shape.set_pixel(p.pixel[0], p.pixel[1])
     shape.keep(h264enc.MOST_KEPT)
     // The encoder can read files, but here it never does.

@@ -1,0 +1,243 @@
+/// Stream copy to Ogg Opus. Work only on whole streams; in particular never
+/// use the decoder's recovery from holes or its choice of a first audio track.
+namespace dropin
+
+fn opus_copy_job(mut c: Command, place: str, p: Pulse) -> Told needs { std.sys.Fs, std.sys.Stdio } fails { Hand } {
+    if c.inputs.len() != 1 || c.outputs[0].take_for("c", "a") != .Some("copy") { fail hand("Opus copy needs one input") }
+    if c.outputs[0].take("movflags", "") is .Some(f) {
+        if f != "+faststart" && f != "faststart" { fail hand("-movflags $f") }
+    }
+    let path = c.inputs[0].name
+    let (fd, input) = open_plain(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let told = Told { format: "opus" }
+    let page = Page { name: path.clone(), format: "ogg" }
+    let audio = 0u64
+    try {
+        let magic = piece(fd, 0, 4)?
+        // As with other copy jobs, only Place.keep can publish this file.
+        let out = std.sys.Fs.open(place, .ReadWriteCreateTrunc)?
+        defer std.sys.Fs.close(move out)?
+        if std.bytes.eq(magic.view_of(), b"OggS") {
+            opus_selection(mut c, [.Audio], 0)?
+            copy_ogg_opus(fd, out, input.size, mut page, mut told)?
+        } else if std.bytes.eq(magic.view_of(), b"\x1A\x45\xDF\xA3") {
+            let f = mkv.File.read(fd, .Webm)?
+            audio = opus_track(f, mut c, mut page)?
+            copy_webm_opus(fd, out, f, audio, mut page, mut told)?
+        } else { fail hand("Opus copy needs Ogg or WebM") }
+    } catch {
+        mp4.Bad { why } => fail hand(why)
+        opus.Bad { why } => fail hand(why)
+        std.sys.IoError { .. } => fail hand("the Opus input cannot be read or the output cannot be written")
+        _ => ?
+    }
+    told.size = size_of_new(place)?
+    let picks: Vec<Stream> = [Stream { input: 0, number: audio }]
+    told.heads = say_copy(p, [move page], picks, "opus", c.outputs[0].name, .None, "", "")
+    told
+}
+
+priv fn opus_selection(mut c: Command, kinds: Vec<Kind>, audio: u64) fails { Hand } {
+    // Without -map the output format selects only sound, even without -vn.
+    let mapped = c.outputs[0].has("map")
+    let picks = choose(mut c.outputs[0], if mapped { [kinds.clone()] } else { [[Kind.Audio]] })?
+    if picks.len() != 1 || (mapped && picks[0].number != audio) { fail hand("Opus copy needs just the audio track") }
+    if c.leftover() is .Some(x) { fail hand("$x is not used by Opus copy") }
+}
+
+/// Keep the actual OpusHead, including the original rate, pre-skip, signed
+/// output gain and mapping table. read_setup accepts one mono or stereo stream.
+priv fn copy_setup(head: [u8]) -> opus.Setup fails { Hand, opus.Bad } {
+    let setup = opus.read_setup(head)?
+    if head[8] != 1 || head.len() != (if head[18] == 0 { 19 } else { 21 + setup.channels }) {
+        fail hand("unsupported Opus header")
+    }
+    setup
+}
+
+priv fn opus_line(setup: opus.Setup, size: u64) -> Line fails { Hand } {
+    Line { codec: "opus", looks: "48000 Hz, ${channels_name(setup.channels)?}, fltp", settings: size }
+}
+
+/// The pages of a single, complete Ogg stream are already in the right
+/// format. Check every packet, page CRC and granule before keeping them.
+priv fn copy_ogg_opus(fd: std.os.Fd, out: std.os.Fd, size: u64, mut page: Page, mut told: Told) needs { std.sys.Fs } fails { Hand, opus.Bad, std.sys.IoError } {
+    let odd = hand("Opus copy needs one complete, continuous Ogg stream")
+    let sums = opus.checksum_tables()
+    let buf = WebBuffer {}
+    let (pos, number, packets, samples, skip) = (0u64, 0u64, 0u64, 0u64, 0u64)
+    let serial = 0u32
+    let wasted = 0u64
+    while pos < size {
+        let n = std.num.min(size - pos, opus.MOST_PAGE)
+        let at = buf.load(fd, pos, n)?
+        let d = buf.data.view_range(at, at + n)
+        let .Some(p) = opus.read_page(sums, d, mut wasted) else { fail odd }
+        if number == 0 { serial = p.serial }
+        if p.serial != serial || p.number.to_u64() != number || p.first != (number == 0) || p.last != (pos + p.size == size) ||
+           p.goes_on || d[5] & 0xF8 != 0 || p.count == 0 || d[p.body - 1] == 255 { fail odd }
+        let start = p.body
+        let end = start
+        let last = 0u64
+        for i in 27..p.body {
+            end += d[i].to_u64()
+            if d[i] == 255 { continue }
+            let packet = d[start..end]
+            if number < 2 {
+                if p.last || p.granule != 0 || i + 1 != p.body { fail odd }
+                if number == 0 {
+                    let setup = copy_setup(packet)?
+                    page.lines.push(opus_line(setup, packet.len())?)
+                    skip = setup.skip
+                } else {
+                    if !std.bytes.starts_with(packet, b"OpusTags") { fail odd }
+                    page.lines[0].tags = comments_of_ogg(packet)?
+                }
+            } else {
+                if packet.len() > opus.MOST_PACKET || packets >= opus.MOST_PACKETS { fail odd }
+                let layout = opus.read_layout(packet)?
+                last = layout.count * layout.head.size
+                samples += last
+                packets += 1
+                told.audio += packet.len()
+            }
+            start = end
+        }
+        if p.last {
+            if p.granule > samples || p.granule <= samples - last || p.granule <= skip { fail odd }
+            told.until = .Some((p.granule - skip) * 1000 / 48)
+            let us = p.granule * 1000 / 48
+            page.long = long_text(.Some(us), .Some(0), rate_for(size, us))
+        } else if p.granule != samples { fail odd }
+        std.sys.Fs.write_all(out, d[..p.size])?
+        pos += p.size
+        number += 1
+    }
+    if told.until is .None { fail odd }
+}
+
+/// The strict WebM reader rejects laces, additions and mid-stream padding.
+/// Discarding video needs neither a decoder nor a known frame rate.
+priv fn opus_track(f: mkv.File, mut c: Command, mut page: Page) -> u64 fails { Hand } {
+    let odd = hand("Opus copy needs WebM with one Opus track and at most one video track")
+    if f.kind != "webm" || f.incomplete || f.damaged != 0 || f.another || f.beside || f.chapters ||
+       !f.attachments.is_empty() || f.tick != 1_000_000 || f.tracks.len() > 2 { fail odd }
+    let kinds: Vec<Kind> = []
+    let audio = f.tracks.len()
+    page.format = "matroska,webm"
+    for i in 0..f.tracks.len() {
+        let t = f.tracks[i]
+        if t.number == 0 || (i != 0 && t.number == f.tracks[0].number) || t.packets.is_empty() ||
+           t.closed != "" || t.front.len != 0 || t.stretch != 1.0 { fail odd }
+        if t.kind == 2 && t.codec == .Opus && audio == f.tracks.len() {
+            audio = i
+            kinds.push(.Audio)
+            page.lines.push(Line {})
+        } else if t.kind == 1 {
+            let codec = match t.codec_id { "V_VP9" => "vp9", "V_VP8" => "vp8", "V_AV1" => "av1", _ => fail odd }
+            kinds.push(.Video)
+            let rate = if t.step == 0 { Rate {} } else { Rate { n: 1_000_000_000, per: t.step } }
+            page.lines.push(Line { kind: .Video, codec, looks: "${t.width}x${t.height}", mean: rate, units: Rate { n: 1000 } })
+        } else { fail odd }
+    }
+    if audio == f.tracks.len() { fail odd }
+    opus_selection(mut c, kinds, audio)?
+    audio
+}
+
+/// A single comment page with the title and language, if present.
+priv fn opus_tags(f: mkv.File, t: mkv.Track, mut line: Line) -> std.bytes.Bytes fails { Hand } {
+    if t.language.len() > 128 || t.name.len() > 8192 || f.title.len() > 8192 { fail hand("the Opus tags are too long") }
+    if t.language != "und" && t.language != "" { line.language = t.language.clone() }
+    let title = if t.name != "" { t.name.clone() } else { f.title.clone() }
+    if title != "" { line.tags.push(("title", title)) }
+    if line.language != "" { line.tags.push(("language", line.language.clone())) }
+    let tags = std.bytes.Bytes.new()
+    tags.push_str("OpusTags")
+    tags.push_u32_le(5)
+    tags.push_str("smear")
+    tags.push_u32_le(line.tags.len().to_u32())
+    for (name, value) in line.tags {
+        let d: [u8] = value
+        for x in d { if x < 32 || x == 127 { fail hand("a control character in an Opus tag") } }
+        tags.push_u32_le((name.len() + 1 + value.len()).to_u32())
+        tags.push_str("$name=$value")
+    }
+    tags
+}
+
+/// RFC 7845 sections 4 and 5. The granule counts decoded samples, including
+/// pre-skip. Only the EOS page subtracts the final DiscardPadding.
+priv fn copy_webm_opus(fd: std.os.Fd, out: std.os.Fd, f: mkv.File, audio: u64, mut page: Page, mut told: Told) needs { std.sys.Fs } fails { Hand, opus.Bad, mp4.Bad, std.sys.IoError } {
+    let odd = hand("unsupported WebM Opus settings or packet timing")
+    let t = f.tracks[audio]
+    let head = f.head.view_range(t.settings.at, t.settings.at + t.settings.len)
+    let setup = copy_setup(head)?
+    if t.rate != 48000.0 || (t.output_rate != 0.0 && t.output_rate != 48000.0) || t.channels != setup.channels ||
+       mp4.scale(t.delay, 48000, 1_000_000_000)? != setup.skip || t.drop_front != 0 { fail odd }
+    let cut = mp4.scale(t.drop_end, 48000, 1_000_000_000)?
+    let last = t.packets[t.packets.len() - 1].samples.to_u64()
+    if cut >= last || (t.drop_end != 0 && cut == 0) { fail odd }
+    // A stated BlockDuration can describe the whole packet or its
+    // audible part, rounded to milliseconds. It cannot replace the trim.
+    if t.last_length != 0 && t.last_length != last / 48 && t.last_length != (last + 24) / 48 &&
+       t.last_length != (last - cut) / 48 && t.last_length != (last - cut + 24) / 48 { fail odd }
+    let first = t.packets[0].begin()
+    let delay = ((setup.skip + 24) / 48).to_i64()
+    let .Some(base) = f.begin else { fail odd }
+    if base > 2000 || (base.to_i64() + first != 0 && base.to_i64() + first != delay) { fail odd }
+    page.lines[audio] = opus_line(setup, head.len())?
+    let tags = opus_tags(f, t, mut page.lines[audio])?
+    let sums = opus.checksum_tables()
+    let serial = 0x536D6561u32
+    let bytes = std.bytes.Bytes.new()
+    opus.push_page(sums, mut bytes, 2, 0, serial, 0, [head.len().to_u32()], head)
+    opus.push_page(sums, mut bytes, 0, 0, serial, 1, [tags.len().to_u32()], tags.view_of())
+    let buf = WebBuffer {}
+    let body = std.bytes.Bytes.new()
+    let lengths: Vec<u32> = []
+    let (samples, segments, previous) = (0u64, 0u64, 0u64)
+    let number = 2u32
+    let (floor, nearest, shifted) = (true, true, true)
+    for k in t.packets {
+        let size = k.size.to_u64()
+        if size == 0 || size > opus.MOST_PACKET || !k.key { fail odd }
+        // A whole track must follow one clock. Some muxers round the
+        // negative first PTS and the decoder delay separately (0,21,41,...).
+        let time = k.begin() - first
+        floor = floor && time == (samples / 48).to_i64()
+        nearest = nearest && time == ((samples + 24) / 48).to_i64()
+        shifted = shifted && time == mp4.scale_signed(samples.to_i64() - setup.skip.to_i64(), 1, 48)? + delay
+        if !floor && !nearest && !shifted { fail odd }
+        let at = buf.load(fd, k.place(), size)?
+        let packet = buf.data.view_range(at, at + size)
+        let layout = opus.read_layout(packet)?
+        let count = layout.count * layout.head.size
+        if count != k.samples.to_u64() || (t.step != 0 && t.step != count * 1_000_000 / 48) { fail odd }
+        let need = size / 255 + 1
+        if samples - previous >= 48000 || segments + need > 255 {
+            opus.push_page(sums, mut bytes, 0, samples, serial, number, lengths, body.view_of())
+            if bytes.len() >= 262144 {
+                std.sys.Fs.write_all(out, bytes.view_of())?
+                bytes.clear()
+            }
+            number += 1
+            previous = samples
+            segments = 0
+            lengths.clear()
+            body.clear()
+        }
+        lengths.push(k.size)
+        body.push_bytes(packet)
+        segments += need
+        samples += count
+        told.audio += size
+    }
+    if samples - cut <= setup.skip { fail odd }
+    opus.push_page(sums, mut bytes, 4, samples - cut, serial, number, lengths, body.view_of())
+    std.sys.Fs.write_all(out, bytes.view_of())?
+    let us = (samples - cut - setup.skip) * 1000 / 48
+    told.until = .Some(us)
+    page.long = long_text(.Some(us), .Some((base.to_i64() + first - delay) * 1000), rate_for(f.size, us))
+}

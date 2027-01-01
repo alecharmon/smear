@@ -1,0 +1,87 @@
+/// Frames of a numbered sequence. Check the dimensions and sampling of each
+/// picture before decoding: even a tiny file may ask for very large planes.
+namespace dropin
+
+@derive(Copy, Eq)
+enum Samples { Rgb, Rgba, J420, J422, J444 }
+
+@derive(Copy, Eq)
+struct SequenceFrame { w: u64, h: u64, samples: Samples, progressive: bool = false }
+
+fn SequenceFrame.read(d: [u8], jpg: bool) -> SequenceFrame fails { Hand } {
+    if !jpg {
+        if d.len() < 26 || d[0..8] != b"\x89PNG\r\n\x1a\n" || d[24] != 8 || (d[25] != 2 && d[25] != 6) { fail hand("the sequence is not 8-bit RGB or RGBA PNG") }
+        return SequenceFrame { w: std.bytes.load_u32_be(d, 16).to_u64(), h: std.bytes.load_u32_be(d, 20).to_u64(), samples: if d[25] == 2 { .Rgb } else { .Rgba } }
+    }
+    let head = d[..std.num.min(d.len(), 65536)]
+    let h = jpeg.inspect(head) catch { jpeg.Bad { why } => fail hand(why) }
+    if h.colours != .Ycc || h.parts.len() != 3 || h.orientation != 1 { fail hand("expected a YCbCr JPEG without rotation") }
+    let (y, u, v) = (h.parts[0], h.parts[1], h.parts[2])
+    if y.w != h.w || y.h != h.h || u.w != v.w || u.h != v.h { fail hand("unexpected JPEG colour planes") }
+    let samples: Samples = if u.w * 2 == h.w && u.h * 2 == h.h { .J420 }
+        else if u.w * 2 == h.w && u.h == h.h { .J422 }
+        else if u.w == h.w && u.h == h.h { .J444 }
+        else { fail hand("unexpected JPEG sampling") }
+    SequenceFrame { w: h.w, h: h.h, samples, progressive: h.progressive }
+}
+
+fn Samples.name(s: Samples) -> str {
+    match s { .Rgb => "rgb24", .Rgba => "rgba", .J420 => "yuvj420p", .J422 => "yuvj422p", .J444 => "yuvj444p" }
+}
+
+fn SequenceFrame.canvas(f: SequenceFrame, path: str, first: u64, full: bool) -> Canvas needs { std.sys.Fs } fails { Hand } {
+    let size = f.w * f.h
+    let bytes = std.sys.Fs.read_regular_bounded(path, size * 4 + 1_048_576) catch { _ => fail hand("$path cannot be read") }
+    let d = bytes.view_of()
+    let jpg = f.samples != .Rgb && f.samples != .Rgba
+    if SequenceFrame.read(d, jpg)? != f { fail hand("$path differs in size or kind from the first picture") }
+    if jpg { return Canvas { first, count: 1, px: jpeg_planes(d, size, full)? } }
+    let (_, _, rgb) = edit.rgb_png(d, true) catch { edit.Bad { why } => fail hand("$path: $why") }
+    let px: Vec<u8> = Vec.zeroed_u8(size)
+    let cb: Vec<u8> = Vec.zeroed_u8(size / 4)
+    let cr: Vec<u8> = Vec.zeroed_u8(size / 4)
+    let none: Vec<u8> = []
+    let split = webp.Split.new()
+    let _ = webp.from_rgb(rgb, webp.Shape { w: f.w, h: f.h, colours: .Rgb }, 0, f.h, mut split, mut px, mut cb, mut cr, mut none)
+    px.push_bytes(cb)
+    px.push_bytes(cr)
+    Canvas { first, count: 1, px: move px }
+}
+
+/// Average the chroma samples in each 2x2 luma square. For video range
+/// only, scale luma to 16..235 and chroma to 16..240.
+priv fn jpeg_planes(d: [u8], size: u64, full: bool) -> Vec<u8> fails { Hand } {
+    let p = jpeg.Picture.open(d, true, true) catch { jpeg.Bad { why } => fail hand(why) }
+    let out = jpeg.Output.new()
+    let px: Vec<u8> = Vec.zeroed_u8(size + size / 2)
+    for k in 0..3u64 {
+        let part = p.h.parts[k]
+        out.used = 0
+        p.plane(k, 0, part.down, mut out)
+        let plane = out.view()
+        if k == 0 {
+            if full { px.copy_from_slice(0, plane, 0, size) }
+            else { for i in 0..size { px[i] = (16 + (plane[i].to_u32() * 219 + 127) / 255).to_u8() } }
+            continue
+        }
+        let start = size + (k - 1) * (size / 4)
+        if part.w * part.h == size / 4 {
+            if full { px.copy_from_slice(start, plane, 0, size / 4) }
+            else { for i in 0..size / 4 { px[start + i] = tint(plane[i].to_u32()) } }
+            continue
+        }
+        let step = if part.w == p.h.w { 2u64 } else { 1u64 }
+        for y in 0..p.h.h / 2 {
+            for x in 0..p.h.w / 2 {
+                let i = y * 2 * part.w + x * step
+                let sum = plane[i].to_u32() + plane[i + part.w].to_u32()
+                if step == 2 { sum += plane[i + 1].to_u32() + plane[i + part.w + 1].to_u32() }
+                let average = (sum + step.to_u32()) / (2 * step.to_u32())
+                px[start + y * (p.h.w / 2) + x] = if full { average.to_u8() } else { tint(average) }
+            }
+        }
+    }
+    move px
+}
+
+priv fn tint(v: u32) -> u8 { ((v * 224 + 128 * (255 - 224) + 127) / 255).to_u8() }

@@ -32,6 +32,8 @@ pub struct Command {
     pub outputs: Vec<Part> = []
     /// Options for the whole command.
     pub whole: Part = Part { name: "", given: [] }
+    /// A final group without a file. Never apply it to the preceding output.
+    pub trailing: Vec<Given> = []
     /// The input came through a pipe and is kept in a file.
     pub piped: bool = false
     /// What the command calls it then, and whether it really is a pipe and not a file behind standard input.
@@ -52,17 +54,20 @@ priv fn file_name(name: str) -> str fails { Hand } {
 pub fn Command.read(args: Vec<str>) -> Command fails { Hand } {
     let c = Command {}
     let open: Vec<Given> = []
+    let last_output = false
     let i: u64 = 0
     while i < args.len() {
         let a = args[i].clone()
         i += 1
         if !a.starts_with("-") || a == "-" {
             // A name on its own is an output, and the options in front of it are for it.
+            last_output = true
             c.outputs.push(Part { name: file_name(a)?, given: std.mem.take(mut open), filed: a.starts_with("file:") })
             continue
         }
         if a == "-i" {
             if i == args.len() { fail hand("-i has no name behind it") }
+            last_output = false
             c.inputs.push(Part { name: file_name(args[i])?, given: std.mem.take(mut open), filed: args[i].starts_with("file:") })
             i += 1
             continue
@@ -82,10 +87,25 @@ pub fn Command.read(args: Vec<str>) -> Command fails { Hand } {
         if !w.many { for x in list { if x.name == g.name && x.streams == g.streams && !(w.shape == .Switch && x.value == g.value) { fail hand("the option $a is given twice") } } }
         if w.everywhere { c.whole.given.push(move g) } else { open.push(move g) }
     }
-    if !open.is_empty() { fail hand("the option ${open[0].written} stands behind the last file") }
+    if !open.is_empty() {
+        // ffmpeg warns and ignores these after the final output. In particular,
+        // moving -acodec copy in front of an M4A would replace an AAC encode.
+        // Leave ambiguous groups to ffmpeg; check the muxer in check_early.
+        if !last_output || c.inputs.len() != 1 || c.outputs.len() != 1 { fail hand("the option ${open[0].written} stands behind the last file") }
+        for g in open {
+            if g.written == "-vn" || g.faststart() { continue }
+            if g.name == "c" && g.streams == "a" && (g.value == "copy" || g.value == "libopus") { continue }
+            fail hand("the option ${g.written} stands behind the last file")
+        }
+        c.trailing = move open
+    }
     if c.inputs.is_empty() { fail hand("there is no input") }
     if c.outputs.is_empty() { fail hand("there is no output") }
     c
+}
+
+fn Given.faststart(g: Given) -> bool {
+    g.written == "-movflags" && (g.value == "+faststart" || g.value == "faststart")
 }
 
 /// `b:a` is the option b for the streams a.
@@ -198,8 +218,9 @@ pub fn micros_of(s: str) -> u64 fails { Hand } {
     for p in whole.split(":") {
         if p.len() == 0 || p.len() > 9 { fail wrong }
         let x = std.num.parse_u64(p) catch { _ => fail wrong }
-        // Minutes and seconds behind a colon are below 60 and have at most two digits.
-        if n > 0 && (x > 59 || p.len() > 2) { fail wrong }
+        // In [HH:]MM:SS even the leading minutes are below 60. No signed fields.
+        if colons > 0 && p.starts_with("+") { fail wrong }
+        if (n > 0 || colons == 1) && (x > 59 || p.len() > 2) { fail wrong }
         sum = sum * 60 + x
         n += 1
     }

@@ -164,17 +164,24 @@ priv fn encode(q: Asked, move set: str) needs { std.sys.Fs, std.tasks.Tasks } fa
 }
 
 /// Decodes the packets of a file that is open into another one.
-priv fn play_all(s: Song, input: std.os.Fd, output: std.os.Fd, threads: u64, floating: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Refused } {
+pub fn play_all(s: Song, input: std.os.Fd, output: std.os.Fd, threads: u64, floating: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Refused } {
     let heard: u64 = 0
     for (a, b) in s.pieces { heard += b - a }
     let f = loud.Format { kind: if floating { .F32 } else { .S16 }, channels: s.channels, rate: s.rate, mask: 0 }
     let fmt: Vec<u8> = []
-    fmt.push_u16_le(if floating { 3 } else { 1 })
+    fmt.push_u16_le(if s.channels == 6 { 0xFFFE } else if floating { 3 } else { 1 })
     fmt.push_u16_le(s.channels.to_u16())
     fmt.push_u32_le(s.rate.to_u32())
     fmt.push_u32_le((s.rate * f.frame()).to_u32())
     fmt.push_u16_le(f.frame().to_u16())
     fmt.push_u16_le((8 * f.kind.bytes()).to_u16())
+    if s.channels == 6 {
+        // WAVE_FORMAT_EXTENSIBLE, 32-bit IEEE float in FL FR FC LFE BL BR order.
+        fmt.push_u16_le(22)
+        fmt.push_u16_le(32)
+        fmt.push_u32_le(0x3F)
+        fmt.push_bytes(b"\x03\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xAA\x00\x38\x9B\x71")
+    }
     let none: Vec<u8> = []
     let (head, _) = loud.new_header(loud.Wav { f, data_at: 0, frames: heard, fmt: move fmt, extras: [] }, none)
     std.sys.Fs.write_all(output, head)?
@@ -206,10 +213,27 @@ priv fn play_all(s: Song, input: std.os.Fd, output: std.os.Fd, threads: u64, flo
     if wrong != .Nothing { fail Refused { why: "packet $first ${wrong.text()}" } }
 }
 
+/// Decode a specific MP4 track, checking the caller's expected format before opening the output.
+/// Configuration 6 is only available as a floating point intermediate for downmixing.
+pub fn decode_track(path: str, track: u64, rate: u64, channels: u64, floating: bool, whole_end: bool, to: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Refused, mp4.Bad } {
+    let q = Asked { input: path.clone(), output: to.clone(), threads: std.tasks.Tasks.width(), bitrate: 0, floating, whole_end }
+    let input = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move input)
+    let m = mp4.Movie.read(input)?
+    let s = read_index(m, track, true)?
+    if s.rate != rate || s.channels != channels || (channels == 6 && !floating) {
+        fail Refused { why: "inconsistent sound settings" }
+    }
+    write_song(q, input, move s)?
+}
+
 priv fn decode(q: Asked) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Refused, mp4.Bad } {
     let input = std.sys.Fs.open(q.input, .Read)?
     defer std.sys.Fs.close_quiet(move input)
-    let s = read_song(mp4.Movie.read(input)?)?
+    write_song(q, input, read_song(mp4.Movie.read(input)?)?)?
+}
+
+priv fn write_song(q: Asked, input: std.os.Fd, move s: Song) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Refused, mp4.Bad } {
     if q.whole_end {
         // Up to the end of the packet in which the sound ends.
         for i in 0..s.pieces.len() { s.pieces[i] = (s.pieces[i].0, std.num.min((s.pieces[i].1 + FRAME - 1) / FRAME, s.place.len()) * FRAME) }

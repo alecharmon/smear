@@ -88,8 +88,15 @@ pub fn write_movie(p: Plan, move parts: Vec<Made>, path: str) needs { std.sys.Fs
     let entries = keep(mut head, sound_entry(p, largest, total * 8 * p.rate / (count * FRAME)))
     let track = mp4.Track { id: 1, handler: mp4.AUDIO, timescale: p.rate, language: 0x55C4, track_header, entries }
     let movie = mp4.Movie { size: total, brand: mp4.tag("M4A "), timescale: p.rate, header, tracks: [move track], head: move head }
-    // Every packet needs the one before it (the "roll" groups of ISO/IEC 14496-12).
-    b.clear()
+    // The edit list leaves out the first packet, which only prepares the second.
+    let take = mp4.Take { track: 0, packets: move packets, origins: move origins, edits: [mp4.Edit { length: p.samples, start: 1024, rate: 0x10000 }], more: roll_groups(count) }
+    for m in move parts { inputs.push(mp4.Input.held(m.bytes)) }
+    mp4.write_file(inputs, movie, [move take], mp4.Look { timescale: p.rate, sound: true }, path)?
+}
+
+/// Every AAC packet needs the one before it (the "roll" groups of ISO/IEC 14496-12).
+pub fn roll_groups(count: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
     b.push_u32_be(26)
     b.push_u32_be(mp4.tag("sgpd"))
     b.push_u32_be(0x100_0000)
@@ -104,8 +111,5 @@ pub fn write_movie(p: Plan, move parts: Vec<Made>, path: str) needs { std.sys.Fs
     b.push_u32_be(1)
     b.push_u32_be(count.to_u32())
     b.push_u32_be(1)
-    // The edit list leaves out the first packet, which only prepares the second.
-    let take = mp4.Take { track: 0, packets: move packets, origins: move origins, edits: [mp4.Edit { length: p.samples, start: 1024, rate: 0x10000 }], more: b.into_vec() }
-    for m in move parts { inputs.push(mp4.Input.held(m.bytes)) }
-    mp4.write_file(inputs, movie, [move take], mp4.Look { timescale: p.rate, sound: true }, path)?
+    b.into_vec()
 }

@@ -55,7 +55,7 @@ pub fn gif_job(mut c: Command, w: Wish, place: str, mut pulse: Pulse) -> Told ne
     if c.leftover() is .Some(z) { fail hand("$z is not used for GIF here") }
     let film = Film.open(c.inputs[0].name, move movie, track, step, others)?
     if f.rate is .None && film.step is .None { fail hand("the pictures of the film come at uneven times") }
-    let (x, y) = f.size_for(film.sheet.w, film.sheet.h)
+    let (x, y) = f.size_for(film.sheet.w, film.sheet.h)?
     // The picture rate: that of the filter, or that of the film.
     let (num, den) = if f.rate is .Some(r) { r } else {
         let (d, s) = film.step ?? (1, 25)
@@ -139,7 +139,7 @@ pub fn film_job(mut c: Command, w: Wish, format: str, place: str) -> Told needs 
     try {
         let x = convert.Input.of(move m, convert.Window {}, silent)?
         if !x.notes.is_empty() { fail hand(x.notes[0]) }
-        let (a, b) = f.size_for(x.picture.width, x.picture.height)
+        let (a, b) = f.size_for(x.picture.width, x.picture.height)?
         if a % 2 != 0 || b % 2 != 0 || a < 16 || b < 16 { fail hand("a film of ${a}x$b") }
         if (x.picture.across != 0 && x.picture.across != x.picture.down) || (a * x.picture.height != b * x.picture.width) { fail hand("the pixels would not be square") }
         let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(input.path))?

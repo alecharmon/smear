@@ -1,0 +1,98 @@
+/// An independent WAV soundtrack for a numbered PNG sequence.
+namespace dropin
+
+fn sequence_with_sound(c: Command) -> bool {
+    c.inputs.len() == 2 && ending_of(c.inputs[0].name) == "png" && c.inputs[0].name.contains("%") &&
+        ending_of(c.inputs[1].name) == "wav" && is_plain(c.inputs[0].name) && is_plain(c.inputs[1].name)
+}
+
+struct Soundtrack { source: Source, goal: Goal, timescale: u64 }
+
+fn sequence_sound(mut c: Command, w: Wish, rate: Rate) -> Option<Soundtrack> needs { std.sys.Fs } fails { Hand } {
+    if c.inputs.len() == 1 { return .None }
+    if !sequence_with_sound(c) { fail hand("the sequence needs one WAV soundtrack") }
+    if (c.inputs[0].take("f", "") ?? "image2") != "image2" || (c.inputs[1].take("f", "") ?? "wav") != "wav" { fail hand("other input formats for the sequence") }
+    let picks = choose(mut c.outputs[0], [[.Video], [.Audio]])?
+    if picks.len() != 2 || picks[0].input != 0 || picks[1].input != 1 { fail hand("the sequence needs video then audio") }
+    if (c.outputs[0].take_for("c", "a") ?? "aac") != "aac" { fail hand("the soundtrack needs AAC") }
+    let path = c.inputs[1].name
+    let (fd, input) = open_plain(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = piece(fd, 0, 12)?
+    if head.len() != 12 || head.view_of()[0..4] != b"RIFF" || std.bytes.load_u32_le(head.view_of(), 4).to_u64() + 8 != input.size { fail hand("$path is not a complete RIFF file") }
+    let s = look_at_wav(path, fd, true)?
+    if s.channels > 2 || s.odd_places || s.tags.odd != "" || s.tags.cover { fail hand("unusual WAV channels or metadata") }
+    if c.outputs[0].take("ar", "") is .Some(x) { if whole_of(x, "the sample rate")? != s.rate { fail hand("the soundtrack is resampled") } }
+    if c.outputs[0].take("ac", "") is .Some(x) { if whole_of(x, "the channels")? != s.channels { fail hand("the soundtrack changes channels") } }
+    let bits = c.outputs[0].take_for("b", "a")
+    let bitrate = if bits is .Some(b) { rate_of(b)? } else if s.channels == 1 { 69000 } else { 128000 }
+    let g = Goal { coding: .Aac, rate: s.rate, channels: s.channels, depth: s.depth, bitrate }
+    judge(w, s, Change {}, g)?
+    // Both edit lengths must be exact, even when the last AAC packet or picture ends between milliseconds.
+    let timescale = s.rate / mp4.gcd(s.rate, rate.n) * rate.n
+    if timescale > 0x7FFF_FFFF { fail hand("the clocks of the picture and sound are too far apart") }
+    .Some(Soundtrack { source: move s, goal: g, timescale })
+}
+
+fn Soundtrack.describe(t: Soundtrack, mut speech: Speech) needs { std.sys.Fs } fails { Hand } {
+    let page = page_of_sound(t.source, t.source.path, false)?
+    speech.map.push(turned_line(1, 0, page.lines[0].codec, "aac", 1))
+    speech.output.lines.push(sound_line(page.lines[0], t.goal, true, false))
+    speech.inputs.push(move page)
+}
+
+fn Soundtrack.encode(t: Soundtrack, path: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Hand } {
+    // The global tags of the second input do not belong to the movie.
+    let source = t.source.clone()
+    source.tags = Tags {}
+    make_sound(source, Change {}, t.goal, path)?
+}
+
+/// The AAC encoder writes a one-track movie. Keep its sample entry, priming edit
+/// and short final packet intact when adding it as the second track of a film.
+struct EncodedSound { track: mp4.NewTrack, take: mp4.Take, input: mp4.Input, bytes: u64, until: u64 }
+
+fn encoded_sound(path: str, timescale: u64) -> EncodedSound needs { std.sys.Fs } fails { Hand, mp4.Bad } {
+    let (m, input) = open_as_written(path)?
+    let list: Vec<mp4.Packet> = []
+    let bytes: u64 = 0
+    let walk = mp4.Samples.new(0)
+    while walk.next(m)? is .Some(p) {
+        bytes += p.size
+        list.push(p)
+    }
+    if list.is_empty() { fail hand("the sound is empty") }
+    let t = m.tracks[0]
+    let edits: Vec<mp4.Edit> = []
+    for e in t.edits { edits.push(mp4.Edit { length: mp4.scale(e.length, timescale, m.timescale)?, start: e.start, rate: e.rate }) }
+    let many = list.len()
+    let until = mp4.scale(std.num.max(list[many - 1].dts, 0).to_u64(), 1_000_000, t.timescale)?
+    let track = mp4.NewTrack { handler: mp4.AUDIO, timescale: t.timescale, language: t.language, entries: entries_as_they_are(m, 0)? }
+    let take = mp4.Take { track: 1, packets: move list, origins: [mp4.Origin { input: 1, until: many }], edits: move edits }
+    EncodedSound { track: move track, take: move take, input: move input, bytes, until }
+}
+
+fn EncodedSound.append(move a: EncodedSound, mut tracks: Vec<mp4.NewTrack>, mut takes: Vec<mp4.Take>, mut inputs: Vec<mp4.Input>) {
+    let EncodedSound { track, take, input, .. } = move a
+    tracks.push(move track)
+    takes.push(move take)
+    inputs.push(move input)
+}
+
+fn Soundtrack.track(t: Soundtrack, path: str, samples: u64, mut told: Told) -> EncodedSound needs { std.sys.Fs } fails { Hand, mp4.Bad } {
+    let audio = encoded_sound(path, t.timescale)?
+    let count = audio.take.packets.len()
+    let last = audio.take.packets[count - 1]
+    let length = mp4.scale(samples, t.timescale, t.goal.rate)?
+    // The encoder adds one frame of priming, hidden by the edit, and no audible padding.
+    let frame = aac.FRAME
+    if audio.track.timescale != t.goal.rate || count != 1 + (samples + frame - 1) / frame ||
+        last.dts.to_u64() + last.duration != samples + frame || audio.take.edits.len() != 1 ||
+        audio.take.edits[0].start != frame.to_i64() || audio.take.edits[0].length != length {
+        fail hand("the AAC track does not match the WAV length")
+    }
+    audio.take.more = aac.roll_groups(count)
+    told.audio = audio.bytes
+    told.until = .Some(std.num.max(told.until ?? 0, mp4.scale(samples, 1_000_000, t.goal.rate)?))
+    move audio
+}

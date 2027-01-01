@@ -76,7 +76,9 @@ pub struct Desk { works: Vec<Work> }
 /// A picture, input or output, takes at most so many bytes.
 pub const MOST_BYTES: u64 = 536870912
 
-pub fn Scaler.new(format: Format, from: (u64, u64), to: (u64, u64), filter: Filter, place: Place) -> Scaler fails { Bad } {
+/// For a chroma plane scaled separately as gray, `left_input` moves just its input samples to the left luma column.
+pub fn Scaler.new(format: Format, from: (u64, u64), to: (u64, u64), filter: Filter, place: Place, left_input: bool = false) -> Scaler fails { Bad } {
+    if left_input && format != .Gray && format != .Gray10le { fail Bad { why: "a left input origin needs a single chroma plane" } }
     for n in [from.0, from.1, to.0, to.1] {
         if n == 0 || n > MOST_SIDE { fail Bad { why: "width and height must be from 1 to $MOST_SIDE" } }
     }
@@ -86,7 +88,7 @@ pub fn Scaler.new(format: Format, from: (u64, u64), to: (u64, u64), filter: Filt
     for i in 0..std.num.min(format.planes(), 2) {
         let (a, b) = (format.plane(from.0, from.1, i), format.plane(to.0, to.1, i))
         // Chroma samples of pictures with an odd size lie on the same grid as others, so the ratio is that of the picture.
-        plans.push(Plan.new(Shape { from: (a.w, a.h), to: (b.w, b.h), big_from: from, big_to: to, gap: if format == .Rgb24 { 3 } else { 1 }, bits: format.bits(), left: i > 0 && format.halved().0 && place != .Centre, top: i > 0 && format.halved().1 && place == .TopLeft }, filter)?)
+        plans.push(Plan.new(Shape { from: (a.w, a.h), to: (b.w, b.h), big_from: from, big_to: to, gap: if format == .Rgb24 { 3 } else { 1 }, bits: format.bits(), left: i > 0 && format.halved().0 && place != .Centre, top: i > 0 && format.halved().1 && place == .TopLeft }, filter, left_input)?)
     }
     Scaler { format, from, to, plans: move plans }
 }

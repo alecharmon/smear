@@ -17,7 +17,7 @@ pub struct Voice {
 
 /// The frame that starts with an ADTS header at `at`.
 @derive(Copy)
-priv struct Adts {
+pub struct Adts {
     voice: Voice
     /// The size of the header, and of header and sound together.
     head: u64
@@ -27,7 +27,7 @@ priv struct Adts {
 }
 
 /// Reads an ADTS header. Nothing if there is none at this place.
-priv fn read_adts(d: [u8], at: u64) -> Option<Adts> {
+pub fn read_adts(d: [u8], at: u64) -> Option<Adts> {
     if d.len() < 7 || at > d.len() - 7 { return .None }
     // Twelve set bits, one for the version, and two zeros for the layer.
     if d[at] != 0xFF || d[at + 1] & 0xF6 != 0xF0 { return .None }

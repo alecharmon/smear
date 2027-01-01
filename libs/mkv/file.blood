@@ -35,6 +35,8 @@ pub struct Colour {
     primaries: u64 = 2
     /// 1 is the range of television, 2 the full range.
     range: u64 = 0
+    /// Horizontal and vertical ChromaSiting. 0 is unspecified, 1 collocated, 2 half a pixel away.
+    pub siting: [u64; 2] = [0; 2]
     max_cll: u64 = 0
     max_fall: u64 = 0
     /// Red, green, blue and white as x and y, then the highest and the lowest light.
@@ -155,6 +157,8 @@ pub struct File {
     pub head: std.bytes.Bytes
     /// Which tracks to list: see [[Wish]].
     wish: Wish = .All
+    /// Allow a final AAC DiscardPadding in addition to the strict WebM blocks.
+    aac_padding: bool = false
     room: u64 = mp4.MOST
     laces: Vec<u64> = []
     /// Whether the general information was read.
@@ -201,8 +205,8 @@ fn is_top(id: u64) -> bool {
 }
 
 /// Reads the headers of the open file `fd` and lists its packets.
-pub fn File.read(fd: std.os.Fd, wish: Wish) -> File needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
-    let f = File { size: std.sys.Fs.size(fd)?, wish, head: std.bytes.Bytes.new() }
+pub fn File.read(fd: std.os.Fd, wish: Wish, aac_padding: bool = false) -> File needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let f = File { size: std.sys.Fs.size(fd)?, wish, aac_padding, head: std.bytes.Bytes.new() }
     let w = Window.new(f.size)
     if wish == .Webm { w.portion = 131072 }
     let (from, end) = open_segment(mut f, mut w, fd)?
@@ -240,7 +244,9 @@ fn open_segment(mut f: File, mut w: Window, fd: std.os.Fd) -> (u64, u64) needs {
     if !s.unknown && !s.fits(size) { f.incomplete = true }
     if s.fits(size) {
         end = s.end()
-        f.another = w.element(fd, end)? is .Some(x) && x.id == EBML
+        // A strict copy must account for the entire input, not just
+        // the first segment (including when a second EBML header is absent).
+        f.another = (f.wish == .Webm && end != size) || (w.element(fd, end)? is .Some(x) && x.id == EBML)
     }
     (s.at, end)
 }
@@ -295,6 +301,7 @@ fn read_segment(mut f: File, mut w: Window, fd: std.os.Fd, from: u64, end: u64, 
         }
         if e.id == CLUSTER {
             if f.tracks.is_empty() {
+                if f.wish == .Webm { fail mp4.Bad { why: "WebM copy needs the tracks before the clusters" } }
                 // The list of tracks can stand behind the clusters.
                 if find_later(mut w, fd, e, end)? is .Some(x) { read_tracks(mut f, fd, x)? }
                 if f.tracks.is_empty() { fail mp4.Bad { why: "the file has no list of tracks" } }
@@ -315,6 +322,9 @@ fn read_segment(mut f: File, mut w: Window, fd: std.os.Fd, from: u64, end: u64, 
             // An unknown element is fine if something known comes behind it. Otherwise it is no element.
             at = pass_damage(mut f, mut w, fd, at, end)?
             continue
+        }
+        if f.wish == .Webm && ((e.id == INFO && have_info) || (e.id == TRACKS && !f.tracks.is_empty())) {
+            fail mp4.Bad { why: "WebM copy needs a single set of headers" }
         }
         if e.id == INFO && !have_info {
             read_info(mut f, fd, e)?
@@ -353,6 +363,9 @@ fn find_later(mut w: Window, fd: std.os.Fd, e: Element, end: u64) -> Option<Elem
 /// Finds the next cluster behind bytes that cannot be read, or the headers if they are not read yet, and
 /// gives its place or `end`.
 fn pass_damage(mut f: File, mut w: Window, fd: std.os.Fd, at: u64, end: u64) -> u64 needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    // A strict copy cannot recover across a gap. Do not scan the rest
+    // of a possibly very large damaged recording for a new sync point.
+    if f.wish == .Webm { fail mp4.Bad { why: "damaged WebM element" } }
     let from = at + 1
     while from < end && end - from > HEADER {
         w.load(fd, from, HEADER + 1)?
@@ -571,6 +584,8 @@ fn read_colour(d: [u8], e: Element) -> Colour fails { mp4.Bad } {
     while next(d, mut at, e.end())? is .Some(x) {
         match x.id {
             0x55B1 => c.matrix = uint(d, x)?,
+            0x55B7 => c.siting[0] = uint(d, x)?,
+            0x55B8 => c.siting[1] = uint(d, x)?,
             0x55B9 => c.range = uint(d, x)?,
             0x55BA => c.transfer = uint(d, x)?,
             0x55BB => c.primaries = uint(d, x)?,

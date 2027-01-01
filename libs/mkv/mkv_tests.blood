@@ -541,3 +541,24 @@ test "the WebM copier refuses hidden, laced and augmented blocks and non-final p
         }
     }
 }
+
+test "AAC extraction accepts duration alone only on the last block" {
+    let last = el(0xA0, glue([block(0xA1, 2, 21, 0, b"tail"), num(0x9B, 11)]))
+    for more in [false, true] {
+        let blocks: Vec<Vec<u8>> = [simple(2, 0, b"first"), last.clone()]
+        if more { blocks.push(simple(2, 42, b"unexpected")) }
+        provide { std.sys.MemFs } {
+            std.sys.Fs.write("audio.mkv", whole([aac([])], [cluster(0, blocks)]))?
+            let fd = std.sys.Fs.open("audio.mkv", .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let strict = File.read(fd, .Webm)?
+            assert strict.damaged > 0
+            let f = File.read(fd, .Webm, true)?
+            if more { assert f.damaged > 0 }
+            else {
+                assert f.damaged == 0 && f.tracks[0].packets.len() == 2
+                assert f.tracks[0].last_length == 11 && f.tracks[0].drop_end == 0
+            }
+        }
+    }
+}

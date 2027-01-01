@@ -132,7 +132,12 @@ if __name__ == '__main__':
         generate(root, '-i', 'a.m4a', '-c', 'copy', '-movflags', '+dash+frag_keyframe', 'audio-dash.m4a')
         generate(root, '-i', 'v.mp4', '-c', 'copy', '-movflags', '+dash+frag_keyframe', 'video-dash.mp4')
         generate(root, '-i', 'a.m4a', '-ar', '44100', '-ac', '1', '-t', '5.713', '-c:a', 'aac', 'mono.m4a')
+        # The default siting varies by encoder and release. Exercise an
+        # explicit horizontal and vertical position in each output muxer.
+        generate(root, '-i', 'v.webm', '-c', 'copy', '-chroma_sample_location', 'center', 'center.webm')
+        generate(root, '-i', 'v.webm', '-c', 'copy', '-chroma_sample_location', 'left', 'left.webm')
         tests = [('webm', v, 'a.webm') for v in ('v.webm', 'av1.mp4', 'vp9-10.webm', 'av1-10.mp4')]
+        tests += [('webm', 'center.webm', 'a.webm'), ('mkv', 'left.webm', 'a.webm')]
         tests += [('mkv', v, a) for v, a in [('vp9-10.webm', 'a.webm'), ('av1-10.mp4', 'a.webm'),
                                             ('v.mp4', 'a.m4a'), ('v.mp4', 'a.webm'), ('vp9-10.webm', 'mono.m4a'),
                                             ('video-dash.mp4', 'audio-dash.m4a'), ('both.mp4', None)]]

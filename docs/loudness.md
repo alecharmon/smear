@@ -21,7 +21,24 @@ Input: WAV with 16, 24 or 32 bit whole numbers or 32 bit floating point, 1 to 8 
 5. **The limiter** looks 2 s back and 5 ms ahead. The gain starts from full at that place, and what is missing has faded to 2e-9.
 6. **The gain.** The limiter takes some loudness away, so the gain is raised until the result is within 0.03 LU of the target. It stops when less than a quarter of a raise arrives.
 
-## Limits
+## Silence
+
+Smear can detect silence in mono or stereo WAV (16-bit or floating point),
+MP3, AAC and Opus. Use `mono=1` to report each channel separately.
+
+```sh
+smear -i talk.mp3 -af silencedetect=noise=-30dB:d=0.5 -f null -
+```
+
+`noise`, `duration` and `mono` can be set by name or by position.
+Smear passes 24-bit WAV, output-side `-ss` or `-t`, and changes to the sample
+rate or channel count to FFmpeg.
+
+By default, Smear uses FFmpeg for FLAC because it decodes faster and for
+Vorbis because small decoder differences can shift silence boundaries.
+Set `SMEAR_USE=ours` to opt into native detection on those inputs.
+
+## Limits of the standalone `bbloud` tool
 
 - Only WAV. For other formats ffmpeg has to decode, and then its time counts.
 - The standalone `bbloud` tool uses one gain for the whole file. The drop-in CLI also implements dynamic `loudnorm` as described below.

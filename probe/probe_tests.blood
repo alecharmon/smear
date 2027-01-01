@@ -8,6 +8,188 @@ priv fn refused(words: str) -> str {
     }
 }
 
+test "recognize two ffprobe layouts and leave other executables alone" {
+    assert layout_of(b"") == .Unknown
+    assert layout_of(b"#!/bin/sh\n# libavformat.so.60 ffprobe version 6.1\n") == .Unknown
+    assert layout_of(b"\x7FELF\x00libavformat.so.60\x00ffprobe version 6.1.1") == .Six
+    assert layout_of(b"\x7FELF\x00libavformat.so.61\x00ffprobe version 6.1.1") == .Unknown
+    assert layout_of(b"\xCF\xFA\xED\xFE\x00libavformat.63.dylib\x009.0.2\x00stream_groups\x00mime_codec_string\x00") == .Nine
+    assert layout_of(b"\x7FELF\x00FFmpeg version 9.0.2\x009.0.2\x00mime_codec_string\x00stream_groups\x00") == .Nine
+    assert layout_of(b"\x7FELF\x00libavformat.so.63\x009.0.2\x00stream_groups\x00") == .Unknown
+    assert layout_of(b"\x7FELF\x00libavformat.so.63\x009.1.0\x00mime_codec_string\x00stream_groups\x00") == .Unknown
+    assert layout_of(b"\x7FELF\x00libavformat.so.63\x0019.0.2\x00stream_groups\x00mime_codec_string\x00") == .Unknown
+    assert layout_of(b"\x7FELF\x00libavformat.so.63\x00stream_groups\x00mime_codec_string\x009.0.") == .Unknown
+}
+
+test "9.1 release markers on shared and static Linux and macOS builds" {
+    // Fragments of the version, dependency and output strings, not filenames.
+    for header in [b"\x7FELF\x00", b"\xCF\xFA\xED\xFE\x00"] {
+        let d = std.bytes.Bytes.new()
+        d.push_bytes(header)
+        d.push_bytes(b"mime_codec_string\x00nb_stream_groups\x00seek_preroll\x00")
+        d.push_bytes(b"show_entries\x00show_streams\x00show_program_version\x00codec_name\x00")
+        d.push_bytes(b"FFmpeg version 9.10\x009.1.4\x009.1.6\x00")
+        assert layout_of(d.view_of()) == .Selected
+        let n = d.len()
+        d.push_bytes(b"FFmpeg version 9.1\x00")
+        assert layout_of(d.view_of()) == .NineOne
+        d.resize(n, 0)
+        if header[0] == 0x7F { d.push_bytes(b"libavformat.so.63\x00") } else { d.push_bytes(b"libavformat.63.dylib\x00") }
+        assert layout_of(d.view_of()) == .Selected
+        let end = d.len()
+        d.push_bytes(b"9.1\x00")
+        assert layout_of(d.view_of()) == .NineOne
+        d.resize(end, 0)
+        d.push_bytes(b"9.1.0\x00")
+        assert layout_of(d.view_of()) == .NineOne
+    }
+    assert layout_of(b"\x7FELF\x00libavformat.so.60\x00ffprobe version 6.10.1") == .Unknown
+    assert layout_of(b"#!/bin/sh\n# show_entries\x00show_streams\x00show_program_version\x00codec_name\x00stream_groups\x00") == .Unknown
+}
+
+test "other modern builds require every selected field and the writer to be compatible" {
+    for query in ["-show_entries format=duration -of csv=p=0", "-show_entries stream=codec_name,width,height",
+                  "-show_entries format=duration:stream=index,codec_name -of default=nw=1", "-show_entries format=size -of json"] {
+        let a = Ask.read([s.clone() for s in "-v error $query x.mp4".split(" ")])?
+        a.use_layout(.Selected)?
+        assert a.wants.layout == .Selected
+    }
+    for query in ["-show_streams", "-show_format", "-show_entries stream", "-show_entries format=duration,nb_stream_groups",
+                  "-show_entries stream=codec_name,seek_preroll", "-show_entries stream=width -of json",
+                  "-show_entries stream=index:stream_tags=language", "-show_entries format=duration:stream_disposition=default",
+                  "-show_entries format=duration -count_packets", "-show_entries packet=pts", "-show_entries format=duration -pretty",
+                  "-show_entries format=duration -of xml", "-show_entries format=duration -v warning"] {
+        let a = Ask.read([s.clone() for s in "-v error $query x.mp4".split(" ")])?
+        assert (try a.use_layout(.Selected)) is .Err(_)
+    }
+}
+
+test "9.1 stream selections omit program and group lists and distinguish unknown AAC level" {
+    let a = Ask.read(["-v", "error", "-show_entries", "stream=index,codec_name,level,initial_padding,seek_preroll", "x.m4a"])?
+    a.use_layout(.NineOne)?
+    let audio = Stream { kind: .Audio, codec: "aac", tag: ['m', 'p', '4', 'a'], profile: "LC", channels: 1 }
+    let r = Report { name: "x.m4a", format: "mov,mp4,m4a,3gp,3g2,mj2", format_long: "QuickTime / MOV", size: 7, streams: [move audio] }
+    r.check(a.wants, [0], false, Look {})?
+    for (form, expected) in [
+        ("json=c=1", "{\n    \"streams\": [\n        { \"index\": 0, \"codec_name\": \"aac\", \"initial_padding\": 0, \"seek_preroll\": 1024 }\n    ]\n}\n"),
+        ("csv=p=0", "0,aac,-99,0,1024\n"),
+    ] {
+        let out = ""
+        let writer = Writer.new(Style.read(form)?)
+        let _ = r.write(mut writer, a.wants, [0], Look {}, { mut b =>
+            out.push(b.to_str() ?? "")
+            b.clear()
+            true
+        })
+        assert out == expected
+    }
+    // An unselected second audio track still invalidates the movie.
+    r.streams.push(r.streams[0].clone())
+    assert (try r.check(a.wants, [0], false, Look {})) is .Err(_)
+}
+
+test "program markers may begin in any lane or cross a search block" {
+    for i in 0..130 {
+        let d = std.bytes.Bytes.new()
+        d.resize(i, 'm')
+        d.push_bytes(b"mime_codec_string\x00")
+        let word = b"mime_codec_string\x00"
+        assert first_marker(d.view_of(), word) == i
+        d.push_bytes(b"mime_codec_string\x00")
+        assert first_marker(d.view_of(), word) == i
+        d.resize(i, 0)
+        d.push_bytes(b"mime_codec_strinX\x00")
+        d.resize(i + 100, 0)
+        assert first_marker(d.view_of(), word) == d.len()
+        d.push_bytes(b"mime_codec_string\x00")
+        assert first_marker(d.view_of(), word) == i + 100
+    }
+}
+
+test "a separate read-only ELF segment is only a search hint" {
+    let d = std.bytes.Bytes.new()
+    d.push_bytes(b"\x7FELF\x02\x01\x01")
+    d.resize(64 + 3 * 56, 0)
+    d.put_u32_le(32, 64)
+    d.put_u16_le(54, 56)
+    d.put_u16_le(56, 3)
+    for i in 0..3u64 {
+        let h = 64 + 56 * i
+        d.put_u32_le(h, 1)
+        d.put_u32_le(h + 4, if i == 1 { 5 } else { 4 })
+        d.put_u32_le(h + 8, i.to_u32() * 1_500_000)
+        d.put_u32_le(h + 32, 14)
+    }
+    d.resize(3_000_000, 0)
+    d.push_bytes(b"stream_groups\x00mime_codec_string\x00seek_preroll\x00FFmpeg version 9.1\x00")
+    assert std.bytes.eq(elf_constants(d.view_of()), b"stream_groups\x00")
+    // The other markers fall outside the segment. The full search still runs.
+    assert inspect(d.view_of(), .ReadLayout) == .Some(.NineOne)
+    let last = 64 + 2 * 56
+    d.put_u32_le(last + 32, (d.len() - 3_000_000).to_u32())
+    assert inspect(d.view_of(), .ReadLayout) == .Some(.NineOne)
+    assert inspect(d.view_of(), .Execute) == .Some(.Unknown)
+    let size = d.len()
+    d.push_bytes(b"smear-dropin-41c7a2")
+    assert inspect(d.view_of(), .Execute) is .None
+    d.put_u32_le(last + 32, (d.len() - 3_000_000).to_u32())
+    assert inspect(d.view_of(), .ReadLayout) is .None
+    d.resize(size, 0)
+    d.put_u32_le(last + 32, (size - 3_000_000).to_u32())
+    for at in [32u64, last + 8, last + 32] {
+        d.put_u32_le(at + 4, 0xFFFFFFFF)
+        assert elf_constants(d.view_of()).len() == 0
+        d.put_u32_le(at + 4, 0)
+    }
+    assert elf_constants(d.view_of()[..63]).len() == 0
+    assert elf_constants(d.view_of()[..last + 55]).len() == 0
+    d.put_u16_le(54, 55)
+    assert elf_constants(d.view_of()).len() == 0
+}
+
+test "probe still checks distant names in large executables" {
+    let d = std.bytes.Bytes.new()
+    d.push_bytes(b"\xCF\xFA\xED\xFE\x00libavformat.63.dylib\x009.0.2\x00")
+    d.resize(3_000_000, 0)
+    d.push_bytes(b"mime_codec_string\x00")
+    assert layout_of(d.view_of()) == .Unknown
+    d.push_bytes(b"stream_groups\x00")
+    assert layout_of(d.view_of()) == .Nine
+    d.put_u32_be(5, 0)
+    assert layout_of(d.view_of()) == .Unknown
+    d.push_bytes(b"FFmpeg version 9.0.2\x009.0.2\x00")
+    assert layout_of(d.view_of()) == .Nine
+}
+
+test "avoid falling back to a copy of smear or a shell wrapper around it" {
+    assert !own_program(b"")
+    assert !own_program(b"#!")
+    assert !own_program(b"#!/bin/sh\nexec /bin/ffprobe\n")
+    assert own_program(b"#!/bin/sh\nexec smear-probe\n")
+    assert own_program(b"\x7FELF\x00smear-dropin-41c7a2")
+    assert !own_program(b"\x7FELF\x00#!smear")
+}
+
+test "ffprobe 9.0 adds a stream group for shared selected entries only" {
+    let w = Wants { layout: .Nine }
+    w.read("stream=index,codec_name,mime_codec_string,refs,film_grain,closed_captions:format=nb_stream_groups")?
+    let v = Stream { codec: "h264", tag: ['a', 'v', 'c', '1'], avc_code: 0x42C01F, whole: true, looks: Looks { samples: "yuv420p" } }
+    let a = Stream { kind: .Audio, codec: "aac", tag: ['m', 'p', '4', 'a'], profile: "LC", channels: 2 }
+    let r = Report { name: "x.mp4", format: "mov,mp4,m4a,3gp,3g2,mj2", format_long: "QuickTime / MOV", size: 7, streams: [move v, move a] }
+    r.check(w, [0, 1], false, Look {})?
+    let out = ""
+    let writer = Writer.new(Style.read("json=c=1")?)
+    let _ = r.write(mut writer, w, [0, 1], Look {}, { mut b =>
+        out.push(b.to_str() ?? "")
+        b.clear()
+        true
+    })
+    assert out == "{\n    \"programs\": [\n\n    ],\n    \"stream_groups\": [\n\n    ],\n    \"streams\": [\n        { \"index\": 0, \"codec_name\": \"h264\", \"mime_codec_string\": \"avc1.42c01f\" },\n        { \"index\": 1, \"codec_name\": \"aac\", \"mime_codec_string\": \"mp4a.40.2\" }\n    ],\n    \"format\": { \"nb_stream_groups\": 0 }\n}\n"
+    let full = Wants { layout: .Nine }
+    full.whole("stream")
+    assert !full.shared_stream
+}
+
 test "seconds are rounded as printf does it" {
     assert six(0.0) == "0.000000"
     assert six(8.0) == "8.000000"
@@ -50,10 +232,10 @@ test "entries are read from their small language" {
     w.read("stream=index, Width,,:format:stream_tags=language")?
     assert w.stream.has("index") && w.stream.has("width") && w.stream.has("WIDTH") && !w.stream.has("height")
     assert w.format.all && w.format_tags.all && w.stream_tags.has("LANGUAGE")
-    assert w.programs && !w.packets() && w.streams() && !w.chapters()
+    assert w.shared_stream && !w.packets() && w.streams() && !w.chapters()
     let empty = Wants {}
     empty.read("stream=")?
-    assert !empty.streams() && !empty.programs
+    assert !empty.streams() && !empty.shared_stream
     assert (try w.read("frame=pts")) is .Err(_)
     assert (try w.read("side_data")) is .Err(_)
 }
