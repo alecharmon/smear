@@ -819,3 +819,9 @@ test "legacy WebM preserves the Opus trim when rebasing a separate audio input" 
     assert audio.blocks[0].time == 7 && audio.blocks[1].time == 28 && audio.end == 48
     assert audio.delay == 6_500_000 && audio.padding == 5_000_000
 }
+
+
+test "safe concat list paths use only portable non-dot components" {
+    for good in ["a.mp4", "chapter-01/part_1.mov"] { assert safe_list_name(good) }
+    for bad in ["", "/a.mp4", "./a.mp4", "dir/../a.mp4", "dir/.hidden/a.mp4", "dir/a b.mp4", "dir//a.mp4", "dir/"] { assert !safe_list_name(bad) }
+}

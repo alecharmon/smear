@@ -310,6 +310,24 @@ fn packets_of(m: mp4.Movie, track: u64) -> u64 fails { mp4.Bad } {
     size
 }
 
+/// With -safe 1, the portable path character set and a relative path are
+/// required; no path component may begin with a period.
+fn safe_list_name(name: str) -> bool {
+    let begins = true
+    let bytes: [u8] = name
+    for x in bytes {
+        if x == '/' {
+            if begins { return false }
+            begins = true
+            continue
+        }
+        if begins && x == '.' { return false }
+        if !((x >= 'a' && x <= 'z') || (x >= 'A' && x <= 'Z') || (x >= '0' && x <= '9') || x == '.' || x == '_' || x == '-') { return false }
+        begins = false
+    }
+    !begins
+}
+
 /// The files of a list for `-f concat`: lines with the word file, a name that may stand in single quotes, and remarks.
 priv fn read_list(path: str, any: bool) -> Vec<str> needs { std.sys.Fs } fails { Hand } {
     let text = std.sys.Fs.read_text(path) catch { _ => fail hand("the list $path cannot be read") }
@@ -325,7 +343,7 @@ priv fn read_list(path: str, any: bool) -> Vec<str> needs { std.sys.Fs } fails {
         let c: [u8] = name
         for x in c { if x == '\'' || x == '\\' || x < 32 || (x == ' ' && !quoted) { fail hand("the list has the line '$l'") } }
         if !is_plain(name) || name == "" { fail hand("the list names $name") }
-        if !any { for x in c { if !((x >= 'a' && x <= 'z') || (x >= 'A' && x <= 'Z') || (x >= '0' && x <= '9') || x == '.' || x == '_' || x == '-' || x == '/') || c[0] == '/' || c[0] == '.' { fail hand("ffmpeg may call the name $name unsafe") } } }
+        if !any && !safe_list_name(name) { fail hand("ffmpeg may call the name $name unsafe") }
         out.push(if name.starts_with("/") { name } else { "$folder$name" })
     }
     if out.is_empty() { fail hand("the list names no file") }
@@ -334,13 +352,17 @@ priv fn read_list(path: str, any: bool) -> Vec<str> needs { std.sys.Fs } fails {
 }
 
 /// Several MP4 files one after the other.
-pub fn concat_job(mut c: Command, format: str, place: str, p: Pulse) -> Told needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, mp4.Blocks, net.Web } fails { Hand } {
+pub fn concat_job(mut c: Command, format: str, place: str, p: Pulse, video_only: bool = false) -> Told needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, mp4.Blocks, net.Web } fails { Hand } {
     let kind = c.inputs[0].take("f", "") ?? ""
     if kind != "concat" { fail hand("the format $kind is given for the input") }
     let safe = c.inputs[0].take("safe", "") ?? "1"
     if safe != "0" && safe != "1" { fail hand("-safe $safe") }
     if format == "ipod" { fail hand("files are joined to M4A") }
     let paths = read_list(c.inputs[0].name, safe == "0")?
+    if video_only {
+        let picks = choose(mut c.outputs[0], [[Kind.Video]])?
+        if picks.len() != 1 || picks[0].number != 0 { fail hand("only the single picture track can be joined here") }
+    }
     if c.leftover() is .Some(x) { fail hand("$x is not used for joining here") }
     let pages: Vec<Page> = []
     let taken: Vec<Stream> = []
@@ -348,6 +370,7 @@ pub fn concat_job(mut c: Command, format: str, place: str, p: Pulse) -> Told nee
         check_apart(paths[i], c.outputs[0].name)?
         let (m, input) = open_as_written(paths[i])?
         let kinds = [kind_of(t) for t in m.tracks]
+        if video_only && (kinds.len() != 1 || kinds[0] != .Video) { fail hand("${paths[i]} is not a video-only file") }
         let picks = choose_all(kinds)?
         check_movie(m, [x.number for x in picks], true)?
         check_format([mp4.tag_text(m.tracks[x.number].format) for x in picks], format)?
