@@ -984,3 +984,16 @@ test "only a single indexed picture map selects among several video tracks" {
         assert (try picture_map([s.clone()], true)).is_err()
     }
 }
+
+test "the names of a batch are staged like its pictures" {
+    provide { std.sys.MemFs } {
+        let b = Batch { folder: "x/out.d" }
+        b.list.push(("0", Place { name: "a.png", temp: "x/out.d/0" }))
+        std.sys.Fs.make_dir_all("x")?
+        let out = Place { name: "a.png", temp: "x/out" }
+        b.record(out)?
+        assert std.sys.Fs.read("x/out.names")? == b"0\x00a.png"
+        // A new file without a temporary one and a sync: one that is there already is refused.
+        assert (try b.record(out)).is_err()
+    }
+}

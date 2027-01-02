@@ -422,7 +422,7 @@ fn Batch.record(b: Batch, out: Place) needs { std.sys.Fs } fails { Hand } {
         names.push_byte(0)
         names.push(leaf)
     }
-    std.sys.Fs.write("${out.temp}.names", std.bytes.of_str(names).view_of().to_vec()) catch { _ => fail hand("the output names cannot be written") }
+    stage_picture("${out.temp}.names", std.bytes.of_str(names).view_of()) catch { _ => fail hand("the output names cannot be written") }
 }
 
 /// Publish the completed worker's files in order, with the HLS playlist last.
