@@ -16,3 +16,22 @@ test "loudnorm leaves invalid targets and unsupported options to ffmpeg" {
         assert r is .Err(_)
     }
 }
+
+test "a louder channel is not clipped before the channels are mixed" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // 0.125 on the left and silence on the right, twelve times as loud: 1.5 and 0 give 0.75.
+        let f = resample.Format { kind: .S16, channels: 2, rate: 48000, mask: resample.usual_mask(2) }
+        let (head, _) = resample.new_header(f, 480, false)
+        let d = std.bytes.Bytes.new()
+        d.push_bytes(head)
+        for _ in 0..480 { d.push_bytes([0u8, 0x10, 0, 0]) }
+        std.sys.Fs.write("in.wav", d.into_vec())?
+        let s = Source { coding: .Wav, path: "in.wav", rate: 48000, channels: 2, depth: 16, tags: Tags {}, kinds: [.Audio] }
+        assert make_sound(s, Change { gain: .Some(12.0) }, Goal { coding: .Wav, rate: 48000, channels: 1 }, "out.wav")? == 480
+        let out = std.sys.Fs.read("out.wav")?
+        for i in 0..480u64 {
+            let at = out.len() - 2 * (i + 1)
+            assert out[at].to_u64() + 256 * out[at + 1].to_u64() == 24576
+        }
+    }
+}

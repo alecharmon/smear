@@ -453,7 +453,8 @@ priv fn sound_steps(s: Source, c: Change, g: Goal, place: str, mut steps: u64) -
     }
     if c.gain is .Some(x) {
         // The result gets more bits than the samples have: then the product must not be rounded to those first.
-        let finer = g.depth > 16 && now.wav.f.kind != .F32
+        // Nor may it be clipped before other channels or a new rate lower the peaks again.
+        let finer = (g.depth > 16 || s.channels != g.channels || s.rate != g.rate) && now.wav.f.kind != .F32
         if cut || finer {
             let f = resample.Format { ..now.wav.f }
             if finer { f.kind = .F32 }
