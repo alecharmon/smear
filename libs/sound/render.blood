@@ -230,7 +230,7 @@ priv fn size_to<T: resample.Real + std.Copy>(mut v: Vec<T>, n: u64) {
 }
 
 /// Adds up frames `from` to `to` of the output in `d.sum`.
-priv fn add_up<T: resample.Real + Row + std.Copy>(
+priv fn add_up<T: resample.Real + Row + std.Copy + std.Storable>(
     p: Plan, inputs: [std.os.Fd], from: u64, to: u64, mut d: Desk<T>, mut raw: std.bytes.Bytes, mut key: Vec<f32>, mut cells: Vec<u32>, mut paths: Paths,
 ) -> bool needs { std.sys.Fs } {
     let ch = p.to.channels
@@ -377,7 +377,7 @@ pub fn render(p: Plan, inputs: [std.os.Fd], from: u64, to: u64, limit: bool, mut
     else { render_in<f64>(p, inputs, from, to, limit, mut w.fine, mut w.raw, mut w.made, mut w.key, mut w.cells, mut w.ride, mut w.paths, mut w.top, mut w.lowest, mut w.cut, mut w.fault) }
 }
 
-priv fn render_in<T: resample.Real + Row + std.Copy>(
+priv fn render_in<T: resample.Real + Row + std.Copy + std.Storable>(
     p: Plan, inputs: [std.os.Fd], from: u64, to: u64, limit: bool, mut d: Desk<T>, mut raw: std.bytes.Bytes, mut made: std.bytes.Bytes, mut key: Vec<f32>, mut cells: Vec<u32>,
     mut ride: Vec<u32>, mut paths: Paths, mut top: f64, mut lowest: u32, mut cut: u64, mut fault: Option<str>,
 ) -> bool needs { std.sys.Fs } {
