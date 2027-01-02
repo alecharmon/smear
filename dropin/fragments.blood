@@ -89,3 +89,23 @@ fn fragmented_track(m: mp4.Movie, track: u64, timescale: u64) -> (mp4.Take, Frag
         _ => ?
     }
 }
+
+/// Sound that only has to be decoded may stand beside other tracks. Says whether its
+/// times jump, as behind the long first packet that ffmpeg writes beside film with a
+/// delay. The decoder counts samples, so only whole sound can be taken then.
+fn fragmented_sound_jumps(m: mp4.Movie, track: u64) -> bool fails { Hand } {
+    let t = m.tracks[track]
+    if t.timescale != t.sample_rate || t.missing > 0 { fail hand("the fragments have unusual sound") }
+    // Only the delay of the encoder may be cut off in front.
+    if t.edits.len() > 1 || (!t.edits.is_empty() && t.edits[0].start != 0 && t.edits[0].start != 1024) { fail hand("the fragments have an edit list of their own") }
+    let (walk, total, next) = (mp4.Samples.new(track), mp4.count(m, track), 0i64)
+    let i: u64 = 0
+    let jumps = false
+    while (walk.next(m) catch { mp4.Bad { why } => fail hand(why) }) is .Some(k) {
+        i += 1
+        if k.dts < next || k.pts != k.dts { fail hand("the fragments go back in time") }
+        if k.dts != next || (k.duration != 1024 && i != total) { jumps = true }
+        next = k.dts + k.duration.to_i64()
+    }
+    jumps
+}

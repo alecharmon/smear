@@ -984,3 +984,21 @@ test "only a single indexed picture map selects among several video tracks" {
         assert (try picture_map([s.clone()], true)).is_err()
     }
 }
+
+test "sound in fragments may jump forward but not back" {
+    let m = dash_sound()
+    assert !fragmented_sound_jumps(m, 0)?
+    m.runs[1].dts = 3100
+    assert fragmented_sound_jumps(m, 0)?
+    for at in [0i64, 3000] {
+        m.runs[1].dts = at
+        assert (try fragmented_sound_jumps(m, 0)).is_err()
+    }
+    m.runs[1].dts = 3072
+    // A short packet in the middle is a gap too.
+    m.runs[0].preset.duration = 1000
+    assert fragmented_sound_jumps(m, 0)?
+    m.runs[0].preset.duration = 1024
+    m.tracks[0].edits[0].start = 4096
+    assert (try fragmented_sound_jumps(m, 0)).is_err()
+}

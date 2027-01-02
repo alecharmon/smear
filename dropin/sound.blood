@@ -196,7 +196,8 @@ priv fn look_at_movie(path: str, whole: bool, mut out: Part) -> Source needs { s
     let kinds = [kind_of(t) for t in m.tracks]
     if tags.cover { kinds.push(.Video) }
     let k = sound_track(path, kinds, mut out)?
-    check_movie(m, [k], whole)?
+    let fragments = m.has_moofs || m.fragmented
+    check_movie(m, [k], whole, fragments)?
     if m.tracks[k].codec != "aac" { fail hand("the sound of $path is ${m.tracks[k].codec}") }
     if start_of(m)? != 0.0 { fail hand("$path does not begin at zero") }
     // A pause in front of the sound is left out by ffmpeg when only the sound is taken, and kept by nobody.
@@ -207,7 +208,7 @@ priv fn look_at_movie(path: str, whole: bool, mut out: Part) -> Source needs { s
         pictures = std.num.max(pictures, mp4.scale(t.edits[0].length, 1_000_000, std.num.max(m.timescale, 1)) catch { mp4.Bad { why } => fail hand(why) })
     }
     // A packet of AAC has 1024 samples. The last one may be told shorter; others are after a visit to Matroska, whose times are whole milliseconds.
-    let jumps = false
+    let jumps = if fragments { fragmented_sound_jumps(m, k)? } else { false }
     let t = m.tracks[k]
     for i in 0..t.times.count {
         let (n, each) = (std.bytes.load_u32_be(m.head.view_of(), t.times.at + 8 * i), std.bytes.load_u32_be(m.head.view_of(), t.times.at + 8 * i + 4))
