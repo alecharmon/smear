@@ -1,8 +1,9 @@
 /// Encodes raw 8 bit 4:2:0 frames as AV1, main profile, for speed, on all cores.
 Package {
     name: "av1enc"
-    entry: "av1enc.cli.main"
-    caps: [.Fs, .Stdio, .Env, .Scheduler, .Process]
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    // Only the command, which the tests call, ends the process.
+    test_caps: [.Fs, .Stdio, .Env, .Scheduler, .Process]
     deps: [
         Dep { name: "mp4", caps: [.Fs, .Stdio, .Env, .Scheduler] }
         // Its tables, and in the tests the decoder.

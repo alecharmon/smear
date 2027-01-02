@@ -144,7 +144,7 @@ priv fn scale_all(q: Asked, mut from: Input, to: Output) -> u64 needs { std.sys.
     Task { scaler: move s, header: std.bytes.of_str(line), frame: std.bytes.of_str("FRAME\n"), lines: true, threads: q.threads }.run(from, to, move begun)?
 }
 
-priv fn run(a: Vec<str>) needs { std.sys.Host, std.tasks.Tasks } fails { Bad } {
+priv fn run(a: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Bad } {
     let q = read_flags(a, std.tasks.Tasks.width())?
     let from = open_input(q.input)?
     // A file gets its name only when it is complete.
@@ -180,21 +180,19 @@ priv fn run(a: Vec<str>) needs { std.sys.Host, std.tasks.Tasks } fails { Bad } {
     }
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let a = std.os.args()
-        if a.is_empty() || a[0] == "--help" || a[0] == "-h" {
-            std.sys.Stdio.eprintln(USAGE)
-            return 2
-        }
-        try {
-            run(a)?
-            0
-        } catch {
-            Bad { why } => {
-                std.sys.Stdio.eprintln("bbscale: $why")
-                1
-            }
+/// What the command does with its arguments; the answer is its exit status.
+pub fn command(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if a.is_empty() || a[0] == "--help" || a[0] == "-h" {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    try {
+        run(a)?
+        0
+    } catch {
+        Bad { why } => {
+            std.sys.Stdio.eprintln("bbscale: $why")
+            1
         }
     }
 }

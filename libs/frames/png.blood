@@ -36,6 +36,9 @@ pub fn Maker.new(s: Shape, level: Level) -> Maker {
     Maker { shape: s, packer: Packer.new(level), trial: Trial.new(), block: Vec.zeroed_u8(block_room(row + 1)), zeros: Vec.zeroed_u8(row), out: Vec.zeroed_u8(HEAD + room_for(s.bytes() + s.h) + 32), even: Vec.zeroed_u8(row + 64), odd: Vec.zeroed_u8(row + 64), mixer: Mixer.new(s.w) }
 }
 
+/// For `make_planar`: rounds as FFmpeg does on 64-bit ARM. See `Mixer.round_as_arm`.
+pub fn Maker.round_as_arm(mut m: Maker) { m.mixer.round_as_arm(m.shape.w) }
+
 /// Signature, header chunk, and length and name of the data chunk.
 priv const HEAD: u64 = 41
 

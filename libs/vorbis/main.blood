@@ -156,5 +156,3 @@ pub fn run(a: Vec<str>, width: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
         }
     }
 }
-
-pub fn main() -> u8 { provide { std.sys.Host, std.tasks.PoolTasks } { run(std.os.args(), std.tasks.Tasks.width()) } }
