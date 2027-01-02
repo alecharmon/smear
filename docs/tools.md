@@ -25,16 +25,16 @@ Run these commands from the repository root with Blood 0.0.25. Start with [the F
 
 | Tool | What it does | Build |
 |---|---|---|
-| `bbmp3` | read and write MP3 | `blood build mp3.main -o bbmp3` |
-| `bbaac` | read and write AAC in M4A files | `blood build aac.main --release -o bbaac` |
+| `bbmp3` | read and write MP3 | `blood build mp3.cli.main -o bbmp3` |
+| `bbaac` | read and write AAC in M4A files | `blood build aac.cli.main --release -o bbaac` |
 | `bbflac` | read and write FLAC | `blood build flac.cli.main --release -o bbflac` |
-| `bbopus` | read and write Opus sound | `blood build opus.main --release -o bbopus` |
+| `bbopus` | read and write Opus sound | `blood build opus.cli.main --release -o bbopus` |
 | `bbvorbis` | read Vorbis sound from Ogg, WebM and MKV | `blood build vorbis.cli.main --release -o bbvorbis` |
 | `bbac3` | read AC-3 and E-AC-3 sound | `blood build ac3.cli.main --release -o bbac3` |
 | `bbdts` | read DTS sound | `blood build dts.cli.main --release -o bbdts` |
-| `bbresample` | change the sample rate, channels and format of WAV or raw sound | `blood build resample.main --release -o bbresample` |
+| `bbresample` | change the sample rate, channels and format of WAV or raw sound | `blood build resample.cli.main --release -o bbresample` |
 | `bbsound` | mix, cut, join, fade and trim sound | `blood build sound.cli.main --release -o bbsound` |
-| `bbloud` | measure the loudness of WAV files and level them | `blood build loud.main -o bbloud` |
+| `bbloud` | measure the loudness of WAV files and level them | `blood build loud.cli.main -o bbloud` |
 
 ## Video codecs
 

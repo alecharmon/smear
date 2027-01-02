@@ -6,7 +6,7 @@ use a directory to test a single library and an entry point to build its CLI.
 
 ```sh
 blood test libs/mp3 --release
-blood build mp3.main --release -o bbmp3
+blood build mp3.cli.main --release -o bbmp3
 ```
 
 | Area | Packages |

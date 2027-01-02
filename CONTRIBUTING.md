@@ -29,8 +29,9 @@ blood test dropin --release
 blood test libs/mp3 --release
 ```
 
-For the library you changed, replace `libs/mp3` with its directory. MP4 tests use
-a debug build, so run `blood test libs/mp4`.
+For the library you changed, replace `libs/mp3` with its directory (and its
+`tool` package when changing CLI code). MP4 tests use a debug build, so run
+`blood test libs/mp4` and `blood test libs/mp4/tool`.
 The [Mac GPU tool](docs/mac-gpu.md#build) has a separate build and test path.
 
 ## Update the agent skill
