@@ -132,12 +132,15 @@ priv fn Camera.add_note(mut c: Camera, key: str, form: u64, b: [u8]) fails { Han
     c.said.push((key.clone(), plain_text(b)?))
 }
 
-/// User data with every name that ffmpeg shows, in the form with a list of names, and the place beside them. ffmpeg counts the kinds of file that the input names among them.
-priv fn Camera.for_all(c: Camera, path: str) -> Vec<u8> needs { std.sys.Fs } fails { Hand } {
-    let d = front_of(path, 256)?.view_of().to_vec()
-    let n = if d.len() < 16 { 0 } else { std.bytes.load_u32_be(d, 0).to_u64() }
-    if n > d.len() || n < 16 || !std.bytes.eq(d[4..8], b"ftyp") { fail hand("the input does not say of which kind it is") }
-    let all: Vec<(str, str)> = [("major_brand", std.text.from_utf8_lossy(d[8..12])), ("minor_version", "${std.bytes.load_u32_be(d, 12)}"), ("compatible_brands", std.text.from_utf8_lossy(d[16..n]))]
+/// User data with every name that ffmpeg shows, in the form with a list of names, and the place beside them. Up to 9.0 ffmpeg counts the kinds of file that the input names among them, and 9.1 does not.
+priv fn Camera.for_all(c: Camera, path: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs } fails { Hand } {
+    let all: Vec<(str, str)> = []
+    if installed_timing() != .Nearest {
+        let d = front_of(path, 256)?.view_of().to_vec()
+        let n = if d.len() < 16 { 0 } else { std.bytes.load_u32_be(d, 0).to_u64() }
+        if n > d.len() || n < 16 || !std.bytes.eq(d[4..8], b"ftyp") { fail hand("the input does not say of which kind it is") }
+        all = [("major_brand", std.text.from_utf8_lossy(d[8..12])), ("minor_version", "${std.bytes.load_u32_be(d, 12)}"), ("compatible_brands", std.text.from_utf8_lossy(d[16..n]))]
+    }
     all.append_cloned(c.said)
     let (keys, list) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
     keys.push_u32_be(0)
@@ -191,7 +194,7 @@ fn Carry.take(mut out: Part) -> Carry fails { Hand } {
 fn Carry.is_plain(c: Carry) fails { Hand } { if c.none || c.every { fail hand("the metadata are asked for in a way that this job does not know") } }
 
 /// Puts the metadata of a movie into the form that the new file has. What is not from a camera goes through [[check_user_data]].
-fn carry_over(mut m: mp4.Movie, camera: Option<Camera>, carry: Carry, format: str, path: str) needs { std.sys.Fs } fails { Hand } {
+fn carry_over(mut m: mp4.Movie, camera: Option<Camera>, carry: Carry, format: str, path: str) needs { std.sys.Env, std.sys.Fs } fails { Hand } {
     if camera is .None { check_user_data(mut m, format)? }
     if carry.none {
         forget(mut m, format)
