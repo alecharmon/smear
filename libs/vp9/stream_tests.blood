@@ -347,3 +347,80 @@ test "data behind the end of a picture" {
         assert seen.is_empty() && why.contains("no whole packet")
     }
 }
+
+test "a stop ends a run of hidden pictures, before it begins and while it goes" {
+    provide { std.tasks.PoolTasks } {
+        let grey = picture(Plan {})
+        let packets: Vec<Vec<u8>> = []
+        for _ in 0..400 { packets.push(grey.clone()) }
+        let d = film(packets)
+        for threads in [1u64, 3] {
+            let units = Packets.of_ivf(d)?
+            for i in 0..units.list.len() { units.list[i].hidden = true }
+            let crew = Crew.new()
+            let v = Video.new(move units, Options { threads })
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                if threads > 1 { for _ in 0..threads { tasks.push_linear(fork { crew.work(d) }) } }
+                // Set before the call: nothing is read.
+                let stop = std.sync.Atomic.new(true)
+                assert gave_nothing(try v.next_unless(crew, d, stop), crew)
+                assert v.packet == 0
+                // Set while it runs, here after twenty looks: it ends far from the end.
+                let looks: u64 = 0
+                assert gave_nothing(try v.next_until(crew, d) {
+                    looks += 1
+                    looks > 20
+                }, crew)
+                assert v.packet > 0 && v.packet <= 20
+                // Not set: it goes on where it was, to the end.
+                stop.store(false, .Relaxed)
+                assert gave_nothing(try v.next_unless(crew, d, stop), crew)
+                assert v.packet == 400
+                // A crew can be stopped with pictures still in work.
+                crew.stop()
+                tasks.drain_with { move x => x.join_ok() }
+            }
+            v.close(crew)
+            crew.close()
+        }
+    }
+}
+
+/// Whether the decoder gave no picture; one that it gave goes back.
+priv fn gave_nothing(move r: Result<Option<Frame>, Bad>, crew: Crew) -> bool {
+    match move r {
+        .Ok(.None) => true
+        .Ok(.Some(f)) => {
+            crew.give_back(move f)
+            false
+        }
+        .Err(_) => false
+    }
+}
+
+test "a crew can be closed after a stop in the middle of hidden pictures" {
+    provide { std.tasks.PoolTasks } {
+        let grey = picture(Plan {})
+        let packets: Vec<Vec<u8>> = []
+        for _ in 0..400 { packets.push(grey.clone()) }
+        let d = film(packets)
+            let units = Packets.of_ivf(d)?
+            for i in 0..units.list.len() { units.list[i].hidden = true }
+        let crew = Crew.new()
+        let v = Video.new(move units, Options { threads: 3 })
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..3 { tasks.push_linear(fork { crew.work(d) }) }
+            let looks: u64 = 0
+            assert gave_nothing(try v.next_until(crew, d) {
+                looks += 1
+                looks > 20
+            }, crew)
+            crew.stop()
+            tasks.drain_with { move x => x.join_ok() }
+        }
+        v.close(crew)
+        crew.close()
+    }
+}

@@ -155,11 +155,21 @@ pub fn Video.close(move v: Video, c: Crew) {
 pub fn Video.timescale(v: Video) -> Option<u64> { v.units.timescale() }
 
 /// The next picture in the order of showing. `data` is the whole file, the same in every call.
-pub fn Video.next(mut v: Video, c: Crew, data: [u8]) -> Option<Frame> fails { Bad } {
+pub fn Video.next(mut v: Video, c: Crew, data: [u8]) -> Option<Frame> fails { Bad } { v.next_until(c, data) { false }? }
+
+/// Like [[Video.next]], but it also gives none soon after `stop` is set. It looks at `stop` before every picture that it begins, waits
+/// for or passes over, so that pictures nobody sees do not keep it busy. None is then not the end of the video, which `stop` tells apart.
+/// Call [[Crew.stop]] afterwards as usual, from the same thread: never to end a call of this that is running.
+pub fn Video.next_unless(mut v: Video, c: Crew, data: [u8], stop: std.sync.Atomic<bool>) -> Option<Frame> fails { Bad } {
+    v.next_until(c, data) { stop.load(.Relaxed) }?
+}
+
+fn Video.next_until(mut v: Video, c: Crew, data: [u8], gone: () -> bool) -> Option<Frame> fails { Bad } {
     loop {
-        let ready = v.poll_picture(c, data, .None, .None)?
+        if gone() { return .None }
+        let ready = v.poll_picture(c, data, .None, .None, gone)?
         if ready is .Some(i) { return .Some(v.picture_at(i)?) }
-        if v.flying == 0 { return .None }
+        if v.flying == 0 || gone() { return .None }
         v.wait(c)
     }
 }
@@ -167,13 +177,15 @@ pub fn Video.next(mut v: Video, c: Crew, data: [u8]) -> Option<Frame> fails { Ba
 /// Advance without waiting on a decoder thread. This lets a pair refill
 /// both crews while decoding the pictures before a sparse request. A slot
 /// stays valid until the next operation on this Video. No slot and no
-/// outstanding work means end of stream.
-fn Video.poll_picture(mut v: Video, c: Crew, data: [u8], movie: Option<view mp4.Movie>, from: Option<i64>) -> Option<u64> fails { Bad } {
+/// outstanding work means end of stream, unless `gone` says to stop: it is
+/// asked before every picture that is begun or passed over.
+fn Video.poll_picture(mut v: Video, c: Crew, data: [u8], movie: Option<view mp4.Movie>, from: Option<i64>, gone: () -> bool) -> Option<u64> fails { Bad } {
     let ahead = if v.threads == 1 { 1 } else { 2 * v.threads + 1 }
     loop {
+        if gone() { return .None }
         while c.done.try_recv().ok() is .Some(d) { v.take(move d) }
         v.drop_hidden(c)
-        while !v.over && v.flying < ahead && v.slices < MOST_SLICES && v.flying + v.ready.len() < ahead + v.planner.buffer {
+        while !v.over && v.flying < ahead && v.slices < MOST_SLICES && v.flying + v.ready.len() < ahead + v.planner.buffer && !gone() {
             v.submit(c, data, movie)?
         }
         if v.given == v.planner.shown.len() {

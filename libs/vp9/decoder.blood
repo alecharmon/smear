@@ -655,14 +655,24 @@ pub fn Video.timescale(v: Video) -> Option<u64> { v.packets.timescale }
 priv const MOST_AHEAD: u64 = 200_000_000
 
 /// The next picture in the order of showing. `data` is the whole file, the same in every call.
-pub fn Video.next(mut v: Video, c: Crew, data: [u8]) -> Option<Frame> fails { Bad } {
+pub fn Video.next(mut v: Video, c: Crew, data: [u8]) -> Option<Frame> fails { Bad } { v.next_until(c, data) { false }? }
+
+/// Like [[Video.next]], but it also gives none soon after `stop` is set. It looks at `stop` before every picture that it begins, waits
+/// for or passes over, so that pictures nobody sees do not keep it busy. None is then not the end of the video, which `stop` tells apart.
+/// Call [[Crew.stop]] afterwards as usual, from the same thread: never to end a call of this that is running.
+pub fn Video.next_unless(mut v: Video, c: Crew, data: [u8], stop: std.sync.Atomic<bool>) -> Option<Frame> fails { Bad } {
+    v.next_until(c, data) { stop.load(.Relaxed) }?
+}
+
+fn Video.next_until(mut v: Video, c: Crew, data: [u8], gone: () -> bool) -> Option<Frame> fails { Bad } {
     // Enough work for all threads, but only so many pictures that their number stays small.
     let most = if v.threads == 1 { 1 } else { 2 * v.threads + 1 }
     loop {
+        if gone() { return .None }
         // Fewer of very large ones.
         let ahead = if most == 1 { 1 } else { std.num.min(most, std.num.max(MOST_AHEAD / std.num.max(v.planner.last_width * v.planner.last_height, 1), 2)) }
         while c.done.try_recv().ok() is .Some(d) { v.take(d) }
-        while !v.over && v.flying < ahead && v.shown.len() - v.given < ahead { v.plan(c, data) }
+        while !v.over && v.flying < ahead && v.shown.len() - v.given < ahead && !gone() { v.plan(c, data) }
         if v.given == v.shown.len() {
             if !v.over && v.flying < ahead { continue }
             if v.flying > 0 {

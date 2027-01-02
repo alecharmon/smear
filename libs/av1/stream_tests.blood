@@ -275,3 +275,107 @@ test "frames that cannot be decoded are told before any memory is taken for them
         assert show(d, 1, false).why == "the stream ends inside a frame"
     }
 }
+
+test "a stop ends a run of hidden pictures, before it begins and while it goes" {
+    provide { std.tasks.PoolTasks } {
+        // The eight pictures of the tiny stream, fifty times over.
+        let one = bytes_from(TINY)
+        let d = one.view_of()[0..32].to_vec()
+        for _ in 0..50 { for i in 32..one.len() { d.push(one[i]) } }
+        for threads in [1u64, 3] {
+            let units = Units.plain(d)?
+            // As a movie marks pictures that an edit list leaves out.
+            units.moment = Moment { hidden: true }
+            let crew = Crew.new(threads)
+            let v = Video.new(move units, Options { threads })
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                if threads > 1 { for _ in 0..threads { tasks.push_linear(fork { crew.work(d) }) } }
+                // Set before the call: nothing is read.
+                let stop = std.sync.Atomic.new(true)
+                assert gave_nothing(try v.next_unless(crew, d, stop), crew)
+                assert v.units.next == 32
+                // Set while it runs, here after twenty looks: it ends far from the end.
+                let looks: u64 = 0
+                assert gave_nothing(try v.next_until(crew, d) {
+                    looks += 1
+                    looks > 20
+                }, crew)
+                assert v.units.next > 32 && v.units.next < d.len() / 4
+                // Not set: it goes on where it was, to the end.
+                stop.store(false, .Relaxed)
+                assert gave_nothing(try v.next_unless(crew, d, stop), crew)
+                assert v.units.next == d.len()
+                // A crew can be stopped with pictures still in work.
+                crew.stop()
+                tasks.drain_with { move x => x.join_ok() }
+            }
+            v.close(crew)
+            crew.close()
+        }
+    }
+}
+
+/// Whether the decoder gave no picture; one that it gave goes back.
+priv fn gave_nothing(move r: Result<Option<Image>, Bad>, crew: Crew) -> bool {
+    match move r {
+        .Ok(.None) => true
+        .Ok(.Some(f)) => {
+            crew.give_back(move f)
+            false
+        }
+        .Err(_) => false
+    }
+}
+
+test "a stop ends a run of units that hold no picture" {
+    provide { std.tasks.PoolTasks } {
+        // A temporal delimiter, then fifty thousand padding units of no length.
+        let d: Vec<u8> = [0x12, 0]
+        for _ in 0..50000 {
+            d.push(0x7A)
+            d.push(0)
+        }
+        let units = Units.plain(d)?
+        let crew = Crew.new(1)
+        let v = Video.new(move units, Options { threads: 1 })
+        let looks: u64 = 0
+        assert gave_nothing(try v.next_until(crew, d) {
+            looks += 1
+            looks > 20
+        }, crew)
+        assert v.units.at < d.len() / 4
+        // It goes on where it was, to the end.
+        assert gave_nothing(try v.next(crew, d), crew)
+        assert v.units.at == d.len()
+        v.close(crew)
+        crew.close()
+    }
+}
+
+test "a crew can be closed after a stop in the middle of hidden pictures" {
+    provide { std.tasks.PoolTasks } {
+        // The eight pictures of the tiny stream, fifty times over.
+        let one = bytes_from(TINY)
+        let d = one.view_of()[0..32].to_vec()
+        for _ in 0..50 { for i in 32..one.len() { d.push(one[i]) } }
+            let units = Units.plain(d)?
+            // As a movie marks pictures that an edit list leaves out.
+            units.moment = Moment { hidden: true }
+        let crew = Crew.new(3)
+        let v = Video.new(move units, Options { threads: 3 })
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..3 { tasks.push_linear(fork { crew.work(d) }) }
+            let looks: u64 = 0
+            assert gave_nothing(try v.next_until(crew, d) {
+                looks += 1
+                looks > 20
+            }, crew)
+            crew.stop()
+            tasks.drain_with { move x => x.join_ok() }
+        }
+        v.close(crew)
+        crew.close()
+    }
+}

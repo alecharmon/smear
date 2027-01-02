@@ -137,7 +137,7 @@ priv fn read_at(m: mp4.Movie, data: [u8], clocks: [Clock], mut videos: Vec<Video
         let waiting: Option<u64> = .None
         for k in 0..clocks.len() {
             if slots[k] is .Some(_) { continue }
-            slots[k] = videos[k].poll_picture(crews[k], data, .Some(m), .Some(clocks[k].pts))?
+            slots[k] = videos[k].poll_picture(crews[k], data, .Some(m), .Some(clocks[k].pts)) { false }?
             if slots[k] is .None {
                 if videos[k].flying == 0 { fail missing(clocks[k]) }
                 waiting = .Some(k)

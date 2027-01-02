@@ -112,6 +112,8 @@ pub struct Video {
     priv trouble: Option<str> = .None
     /// The first damaged picture and why; it and all later ones are not shown.
     priv damaged: Option<(u64, str)> = .None
+    /// How often the stop flag is looked at before it counts as set; the tests make it small, to stop at a known place.
+    priv looks_left: u64 = 0xFFFF_FFFF_FFFF_FFFF
 }
 
 pub fn Crew.new() -> Crew {
@@ -279,6 +281,64 @@ pub fn Video.next(mut v: Video, c: Crew, data: [u8]) -> Option<Frame> fails { Ba
         if move other is .Some(x) { f.add_field(move x, c.shelf) }
         return .Some(move f)
     }
+}
+
+/// Like [[Video.next]], but it also gives none soon after `stop` is set. It looks at `stop` before every picture that it begins, waits
+/// for or passes over, so that pictures nobody sees do not keep it busy. None is then not the end of the video, which `stop` tells apart.
+/// Call [[Crew.stop]] afterwards as usual, from the same thread: never to end a call of this that is running.
+///
+/// It is the loop of [[Video.next]] again, with the looks at the flag; a change to one of the two belongs in the other. One body
+/// for both made the compiler inline the decoder differently, and decoding then took 4% more instructions on one thread.
+pub fn Video.next_unless(mut v: Video, c: Crew, data: [u8], stop: std.sync.Atomic<bool>) -> Option<Frame> fails { Bad } {
+    loop {
+        if v.gone(stop) { return .None }
+        while c.done.try_recv().ok() is .Some(d) { v.take(move d) }
+        // Enough work for all threads, but only so many pictures that their number stays small.
+        let ahead = if v.threads == 1 { 1 } else { 3 * v.threads + 1 }
+        while !v.over && v.flying < ahead && v.slices < MOST_SLICES && v.flying + v.ready.len() < ahead + v.planner.room() && !v.gone(stop) { v.plan(c, data)? }
+        if v.given == v.planner.shown.len() {
+            if !v.over && v.slices < MOST_SLICES {
+                v.plan(c, data)?
+                continue
+            }
+            if v.flying > 0 {
+                v.wait(c)
+                continue
+            }
+            if v.damaged is .Some((_, why)) { fail Bad { why: why.clone() } }
+            if v.trouble is .Some(why) { fail Bad { why: why.clone() } }
+            return .None
+        }
+        let Turn { id, two } = v.planner.shown[v.given]
+        let last = if two { id + 1 } else { id }
+        // Whether an earlier picture is damaged is known only when all earlier ones are done.
+        if v.whole <= last {
+            v.wait(c)
+            continue
+        }
+        if v.damaged is .Some((k, why)) { if last >= k { fail Bad { why: why.clone() } } }
+        v.given += 1
+        let .Some(d) = v.pick(id) else { fail Bad { why: "picture $id was lost" } }
+        let other: Option<Done> = if two { v.pick(last) } else { .None }
+        if d.moment.hidden {
+            d.close(c.shelf)
+            if move other is .Some(x) { x.close(c.shelf) }
+            continue
+        }
+        let .Some(f) = frame_of(move d) else {
+            if move other is .Some(x) { x.close(c.shelf) }
+            fail Bad { why: "picture $id was lost" }
+        }
+        if move other is .Some(x) { f.add_field(move x, c.shelf) }
+        return .Some(move f)
+    }
+}
+
+/// Whether [[Video.next_unless]] is to return now.
+priv fn Video.gone(mut v: Video, stop: std.sync.Atomic<bool>) -> bool {
+    if v.looks_left == 0 { return true }
+    v.looks_left -= 1
+    stop.load(.Relaxed)
 }
 
 /// Takes decoded picture `id` out of those that wait.

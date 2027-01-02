@@ -578,3 +578,83 @@ test "this is no video" {
         assert r.count == 0
     }
 }
+
+test "a stop ends a run of hidden pictures, before it begins and while it goes" {
+    provide { std.tasks.PoolTasks } {
+        let f = Form {}
+        let d: Vec<u8> = []
+        sets(f, mut d)
+        for n in 0..200 { picture(f, n, 19, 0, [], [], false, mut d) }
+        for threads in [1u64, 3] {
+            let units = Units.plain(d)?
+
+            let crew = Crew.new()
+            let v = Video.new(move units, Options { threads })
+            // As a movie marks pictures that an edit list leaves out.
+            v.planner.moment = Moment { hidden: true }
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                if threads > 1 { for _ in 0..threads { tasks.push_linear(fork { crew.work(d) }) } }
+                // Set before the call: nothing is read.
+                let stop = std.sync.Atomic.new(true)
+                assert gave_nothing(try v.next_unless(crew, d, stop), crew)
+                assert v.units.at < 8
+                // Set while it runs, here after twenty looks: it ends far from the end.
+                let looks: u64 = 0
+                assert gave_nothing(try v.next_until(crew, d) {
+                    looks += 1
+                    looks > 20
+                }, crew)
+                assert v.units.at > 0 && v.units.at < d.len() / 4
+                // Not set: it goes on where it was, to the end.
+                stop.store(false, .Relaxed)
+                assert gave_nothing(try v.next_unless(crew, d, stop), crew)
+                assert v.units.at == d.len()
+                // A crew can be stopped with pictures still in work.
+                crew.stop()
+                tasks.drain_with { move x => x.join_ok() }
+            }
+            v.close(crew)
+            crew.close()
+        }
+    }
+}
+
+/// Whether the decoder gave no picture; one that it gave goes back.
+priv fn gave_nothing(move r: std.Result<Option<Frame>, Bad>, crew: Crew) -> bool {
+    match move r {
+        .Ok(.None) => true
+        .Ok(.Some(f)) => {
+            crew.give_back(move f)
+            false
+        }
+        .Err(_) => false
+    }
+}
+
+test "a crew can be closed after a stop in the middle of hidden pictures" {
+    provide { std.tasks.PoolTasks } {
+        let f = Form {}
+        let d: Vec<u8> = []
+        sets(f, mut d)
+        for n in 0..200 { picture(f, n, 19, 0, [], [], false, mut d) }
+            let units = Units.plain(d)?
+
+        let crew = Crew.new()
+        let v = Video.new(move units, Options { threads: 3 })
+        v.planner.moment = Moment { hidden: true }
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..3 { tasks.push_linear(fork { crew.work(d) }) }
+            let looks: u64 = 0
+            assert gave_nothing(try v.next_until(crew, d) {
+                looks += 1
+                looks > 20
+            }, crew)
+            crew.stop()
+            tasks.drain_with { move x => x.join_ok() }
+        }
+        v.close(crew)
+        crew.close()
+    }
+}
