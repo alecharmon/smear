@@ -212,7 +212,9 @@ pub fn Press.new(from: Sheet, to: Finish) -> Press fails { Hand } {
     match to.paper {
         .Png => {
             let format: frames.Format = match from.grain { .Gray => .Gray, .Rgba => .Rgba, _ => if from.depth > 8 { .Rgb16 } else { .Rgb } }
-            p.png.push(frames.Maker.new(frames.Shape { w: to.w, h: to.h, format }, .Fast))
+            let maker = frames.Maker.new(frames.Shape { w: to.w, h: to.h, format }, .Fast)
+            if std.os.host_cpu() is .Aarch64 { maker.round_as_arm() }
+            p.png.push(maker)
         }
         .Jpeg => {
             let (format, sub): (jpeg.Format, jpeg.Subsampling) = match from.grain { .Planar => if from.tall { (.Yuv422, .S422) } else { (.Yuv420, .S420) }, .Rgb => (.Rgb24, .S444), _ => fail hand("a picture with transparency or in gray becomes a JPEG file") }
@@ -394,6 +396,7 @@ priv fn Press.make_plain(mut p: Press, src: [u8], mut out: std.bytes.Bytes) need
                 let .Some(k) = frames.Matrix.named(p.from.space, if p.from.full { "pc" } else { "tv" }) else { fail hand("colours of the kind ${p.from.space}") }
                 let (w, h) = (p.from.w, p.from.h)
                 let m = frames.Mixer.new(w)
+                if std.os.host_cpu() is .Aarch64 { m.round_as_arm(w) }
                 sized(mut p.two, 3 * w * h)
                 let (n, c) = (w * h, w / 2 * (h / 2))
                 for y in 0..h {
@@ -446,6 +449,7 @@ priv fn Press.make_plain(mut p: Press, src: [u8], mut out: std.bytes.Bytes) need
                 sized(mut p.two, 3 * n)
                 let .Some(k) = frames.Matrix.named(p.from.space, if p.from.full { "pc" } else { "tv" }) else { fail hand("colours of the kind ${p.from.space}") }
                 let mixer = frames.Mixer.new(w)
+                if std.os.host_cpu() is .Aarch64 { mixer.round_as_arm(w) }
                 let half = (w + 1) / 2
                 let rows = (h + 1) / 2
                 for y in 0..h {

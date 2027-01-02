@@ -2,12 +2,11 @@
 Package {
     name: "vorbis"
     version: "0.1.0"
-    entry: "vorbis.main"
     deps: [
         Dep { name: "aac", caps: [.Fs, .Stdio, .Env, .Scheduler] },
         Dep { name: "mkv", caps: [.Fs, .Stdio, .Env, .Scheduler] },
         Dep { name: "mp4", caps: [.Fs, .Stdio, .Env, .Scheduler] },
         Dep { name: "opus", caps: [.Fs, .Stdio, .Env, .Scheduler] },
-        Dep { name: "resample", caps: [.Fs, .Stdio, .Env] },
+        Dep { name: "resample", caps: [.Fs, .Stdio, .Env, .Scheduler] },
     ]
 }

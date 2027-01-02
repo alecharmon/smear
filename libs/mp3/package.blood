@@ -2,5 +2,4 @@
 Package {
     name: "mp3"
     version: "0.1.0"
-    entry: "mp3.main"
 }

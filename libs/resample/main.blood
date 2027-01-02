@@ -129,7 +129,7 @@ priv fn fill_from_file(p: Plan, input: std.os.Fd, w: Wav, output: std.os.Fd, thr
     n
 }
 
-priv fn fill_from_pipe(p: Plan, output: std.os.Fd, threads: u64) -> u64 needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+priv fn fill_from_pipe(p: Plan, output: std.os.Fd, threads: u64) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
     let (head, _) = new_header(p.to, 0, true)
     std.sys.Fs.write_all(output, head)?
     let workers = make_workers(p, threads)
@@ -166,7 +166,7 @@ priv fn from_file(q: Asked) -> (Format, u64) needs { std.sys.Fs, std.tasks.Tasks
     done?
 }
 
-priv fn from_pipe(q: Asked) -> (Format, u64) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+priv fn from_pipe(q: Asked) -> (Format, u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
     let .Some(kind) = q.in_kind else { fail Bad { why: "raw samples need --in-rate, --in-channels and --in-format" } }
     if q.in_rate == 0 || q.in_channels == 0 { fail Bad { why: "raw samples need --in-rate, --in-channels and --in-format" } }
     let from = Format { kind, channels: q.in_channels, rate: q.in_rate, mask: usual_mask(q.in_channels) }
@@ -180,10 +180,8 @@ priv fn from_pipe(q: Asked) -> (Format, u64) needs { std.sys.Host, std.tasks.Tas
     (to, finish(q.output, move output, move done)?)
 }
 
-pub fn main() -> u8 { provide { std.sys.Host, std.tasks.PoolTasks } { command_line(std.os.args()) } }
-
 /// Runs one command line and returns the exit status. For programs that have this one inside.
-pub fn command_line(a: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+pub fn command_line(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     if a.is_empty() || a[0] == "--help" || a[0] == "-h" {
         std.sys.Stdio.eprintln(USAGE)
         return 2

@@ -2,7 +2,6 @@
 Package {
     name: "dts"
     version: "0.1.0"
-    entry: "dts.main"
     deps: [
         Dep { name: "mkv", caps: [.Fs, .Stdio, .Env, .Scheduler] },
         Dep { name: "mp4", caps: [.Fs, .Stdio, .Env, .Scheduler] },

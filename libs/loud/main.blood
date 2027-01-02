@@ -127,7 +127,7 @@ priv fn push_format(mut out: str, f: Format, frames: Option<u64>) {
     if frames is .Some(n) { push_number(mut out, "seconds", .Some(n.to_f64() / f.rate.to_f64())) }
 }
 
-priv fn measure(q: Asked) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+priv fn measure(q: Asked) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
     let out: str = ""
     if q.input == "-" {
         let .Some(kind) = q.kind else { fail Bad { why: "raw samples need --rate, --channels and --format" } }
@@ -199,7 +199,7 @@ priv fn level_wav(q: Asked, w: Wav, target: f64, input: std.os.Fd, output: std.o
     out
 }
 
-priv fn level_file(q: Asked) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+priv fn level_file(q: Asked) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
     let .Some(target) = q.target else { fail Bad { why: "level needs --to" } }
     if q.output.is_empty() { fail Bad { why: "level needs -o" } }
     if q.input == "-" { fail Bad { why: "level reads a WAV file, not standard input" } }
@@ -235,10 +235,8 @@ priv fn level_file(q: Asked) needs { std.sys.Host, std.tasks.Tasks } fails { std
     std.sys.Stdio.write_out(out)?
 }
 
-pub fn main() -> u8 { provide { std.sys.Host, std.tasks.PoolTasks } { command_line(std.os.args()) } }
-
 /// Runs one command line and returns the exit status. For programs that have this one inside.
-pub fn command_line(a: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+pub fn command_line(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     if a.is_empty() || (a[0] != "measure" && a[0] != "level") {
         std.sys.Stdio.eprintln(USAGE)
         return 2

@@ -3,7 +3,7 @@
 ## Commands
 
 ```
-blood build vorbis.main --release -o bbvorbis
+blood build vorbis.cli.main --release -o bbvorbis
 bbvorbis decode IN.ogg|IN.webm|IN.mkv -o OUT.wav
       --format s16|s24|s32|f32
       --stream N                       # one stream of a chained Ogg file, counted from 1

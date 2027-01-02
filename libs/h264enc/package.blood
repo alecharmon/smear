@@ -1,7 +1,6 @@
 /// Encodes raw 8 bit 4:2:0 frames as H.264, fast and simple, for previews and drafts.
 Package {
     name: "h264enc"
-    entry: "h264enc.cli.main"
     caps: [.Fs, .Stdio, .Env, .Scheduler]
     deps: [
         Dep { name: "mp4", caps: [.Fs, .Stdio, .Env, .Scheduler] }

@@ -1,7 +1,6 @@
 /// Makes HTTP Live Streaming files from MP4 and turns transport streams and recordings back into MP4.
 Package {
     name: "hls"
-    entry: "hls.cli.main"
     deps: [Dep { name: "mp4", caps: [.Fs, .Stdio, .Env, .Scheduler] }]
     caps: [.Fs, .Stdio, .Env, .Scheduler]
 }

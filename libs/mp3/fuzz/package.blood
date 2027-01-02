@@ -1,0 +1,9 @@
+// FORK PATCH: #6. The fuzzer is a package of its own, so that a project that fetches the library does not check it.
+Package {
+    name: "mp3.fuzz"
+    entry: "mp3.fuzz.main"
+    deps: [
+        Dep { name: "mp3", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+    ]
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+}
