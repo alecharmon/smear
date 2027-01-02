@@ -23,10 +23,20 @@ strip | -y -i turned.mp4 -map_metadata -1 -movflags use_metadata_tags -c copy o.
 keep | -y -i turned.mp4 -movflags use_metadata_tags -c copy o.mp4
 keep | -y -ss 1.2 -i fast.mp4 -t 1.5 -movflags +use_metadata_tags+faststart -c copy o.mp4
 keep | -y -i late.mp4 -movflags use_metadata_tags -c copy o.mov
+encode | -y -i steady.mp4 -c:v libx264 -crf 23 -c:a copy o.mp4
+encode | -y -i upright.mp4 -c:v libx264 -crf 23 -c:a copy o.mp4
+encode | -y -i upright.mp4 -c:v libx264 -crf 23 -c:a aac -b:a 128k -movflags +faststart o.mov
+encode | -y -i upright.mp4 -vf scale=-2:240 -c:v libx264 -crf 23 -c:a copy o.mp4
+encode | -y -ss 1 -i upright.mp4 -t 2 -c:v libx264 -crf 23 -c:a aac -b:a 128k o.mp4
+encode | -y -i upright.mp4 -map_metadata -1 -c:v libx264 -crf 23 -c:a copy o.mp4
+encode | -y -i upright.mp4 -map_metadata -1 -c:v libx264 -crf 23 -an o.mov
+encode | -y -i upright.mp4 -movflags use_metadata_tags -c:v libx264 -crf 23 -c:a copy o.mp4
+encode | -y -i steady.mp4 -c:v libx265 -crf 28 -tag:v hvc1 -c:a copy o.mp4
 # What is left to FFmpeg
 other | -y -i other_maker.mp4 -c copy o.mp4
 other | -y -ss 1 -i other_maker.mp4 -t 1 -c copy o.mp4
 other | -y -i rare_value.mp4 -c copy o.mp4
 other | -y -i turned.mp4 -map_metadata 0 -c copy o.mp4
 other | -y -i turned.mp4 -map_metadata -1 -c:v libx264 -c:a copy o.mp4
+other | -y -i upright.mp4 -map_metadata 0 -c:v libx264 -c:a copy o.mp4
 other | -y -i steady.mp4 -movflags frag_keyframe -c copy o.mp4

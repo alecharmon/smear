@@ -216,8 +216,9 @@ pub fn encode_job(mut c: Command, s: Setting, format: str, place: str, mut what:
     if kind != .Movie && kind != .Matroska { fail hand("the input is neither MP4 nor Matroska") }
     let r = read_recipe(mut c.outputs[0], format)?
     if c.outputs[0].take("pix_fmt", "") is .Some(f) { if f != "yuv420p" { fail hand("-pix_fmt $f") } }
-    if c.outputs[0].take("movflags", "") is .Some(f) {
-        if f != "faststart" && f != "+faststart" { fail hand("-movflags $f") }
+    let carry = Carry.take(mut c.outputs[0])?
+    if format == "webm" { carry.is_plain()? }
+    if carry.faststart {
         pulse.closing = "[$format @ 0x0] Starting second pass: moving the moov atom to the beginning of the file\n"
     }
     let nodes = if c.outputs[0].take_for("filter", "v") is .Some(v) { read_nodes(v)? } else { [] }
@@ -240,6 +241,8 @@ pub fn encode_job(mut c: Command, s: Setting, format: str, place: str, mut what:
         let tags = tags_of_movie(film.movie)
         if tags.odd != "" || !tags.list.is_empty() || film.looks.placed { fail hand("VP9 needs metadata or chroma positioning that cannot be preserved") }
     }
+    // What cannot come along is known from the headers, before any picture is decoded.
+    let user: Vec<u8> = if format == "webm" { [] } else { user_data_for(film.movie, carry, path)? }
     let chain = film.rotation.chain(film.sheet)
     chain.full = film.sheet.full
     if nodes.len() == 1 && (nodes[0].name == "drawtext" || nodes[0].name == "subtitles") {
@@ -285,10 +288,15 @@ pub fn encode_job(mut c: Command, s: Setting, format: str, place: str, mut what:
     if pulse.m.info {
         let report = FilmReport {
             format: format.clone(), codec: plan.ink.name(), writer: r.known.name.clone(), mark: r.mark.clone(), bitrate: plan.bitrate ?? 0,
-            w: plan.w, h: plan.h, pixel: plan.pixel, rate, sound: if tune is .Own(_, _, g) { .Some(g) } else { .None },
+            w: plan.w, h: plan.h, pixel: plan.pixel, rate, sound: if tune is .Own(_, _, g) { .Some(g) } else { .None }, bare: carry.none,
         }
         pulse.opening = report.speech(c, film, input.size, picks, ready, logo)?.text(pulse.m)
     }
+    // What is told of a track is lost in a graph for the whole command. A track out of Matroska has no name of its own here.
+    let names: Vec<TrackName> = [if carry.none || overlay is .Some(_) { TrackName {} } else { name_of_track(film.movie, film.track) }]
+    if !sounds.is_empty() { names.push(if carry.none { TrackName {} } else { name_of_track(film.movie, sounds[0].number) }) }
+    if kind == .Matroska { for i in 0..names.len() { names[i].name = [] } }
+    if format == "mov" { for x in names { if x.name.len() > 255 { fail hand("a track of the input has a very long name") } } }
     let sound_file = "$place.sound"
     let shown = chain.pixel
     let (cw, ch) = (chain.w, chain.h)
@@ -317,7 +325,7 @@ pub fn encode_job(mut c: Command, s: Setting, format: str, place: str, mut what:
         let languages = [film.movie.tracks[film.track].language, if sounds.is_empty() { 0x55C4 } else { film.movie.tracks[sounds[0].number].language }]
         pack_vp9(plan, film_roll, languages, if tune is .None { "" } else { sound_file }, place, mut told)?
     } else {
-        pack_movie(film, input, film_roll, r, rate, (cw, ch), shown, tune, sound_file, format, place, mut told)?
+        pack_movie(film, input, film_roll, r, rate, (cw, ch), shown, tune, sound_file, format, place, mut told, user, names)?
     }
     told
 }
@@ -330,7 +338,7 @@ pub fn movie_ticks(rate: Rate) -> (u64, u64) {
 }
 
 /// Writes the headers and all packets into the new file.
-priv fn pack_movie(film: Film, input: mp4.Input, roll: Roll, r: Recipe, rate: Rate, size: (u64, u64), pixel: [u64; 2], tune: Tune, sound_file: str, format: str, place: str, mut told: Told) needs { std.sys.Fs } fails { Hand } {
+priv fn pack_movie(film: Film, input: mp4.Input, roll: Roll, r: Recipe, rate: Rate, size: (u64, u64), pixel: [u64; 2], tune: Tune, sound_file: str, format: str, place: str, mut told: Told, user: Vec<u8>, names: Vec<TrackName>) needs { std.sys.Fs } fails { Hand } {
     let (scale, d) = movie_ticks(rate)
     let packets: Vec<mp4.Packet> = Vec.with_capacity(roll.packets.len())
     let at: u64 = 0
@@ -385,9 +393,7 @@ priv fn pack_movie(film: Film, input: mp4.Input, roll: Roll, r: Recipe, rate: Ra
         }
         let new = mp4.Movie.made(tracks)
         new.brand = mp4.tag(if format == "mov" { "qt  " } else { "isom" })
-        let tags = tags_of_movie(film.movie)
-        if tags.odd != "" || tags.cover { fail hand("the input has metadata that are not carried") }
-        let user = tags.for_movie()
+        for i in 0..new.tracks.len() { name_track(mut new, i, names[i], format) }
         new.user = mp4.Span { at: new.head.len(), len: user.len() }
         new.head.push_bytes(user)
         mp4.write_file(inputs, new, move takes, mp4.Look { timescale: 1000, titles: true, turns: true }, place)?
