@@ -27,4 +27,4 @@ The [library directory](../libs/) holds the codecs and processing tools.
 | Audio codecs | [MP3](mp3.md) · [AAC](aac.md) · [Opus](opus.md) · [FLAC](flac.md) · [Vorbis](vorbis.md) · [AC-3](ac3.md) · [DTS](dts.md) |
 | Audio processing | [Sound](sound.md) · [Resampling](resample.md) · [Loudness](loudness.md) |
 | Pictures | [Thumbnails](thumbs.md) · [Frame extraction](frames.md) · [JPEG](jpeg.md) · [WebP](webp.md) · [GIF](gif.md) |
-| Editing | [Scale](scale.md) · [Crop and overlay](edit.md) · [Titles](titles.md) · [Subtitles](subs.md) |
+| Editing | [Scale](scale.md) · [Colour filters](colour.md) · [Crop and overlay](edit.md) · [Titles](titles.md) · [Subtitles](subs.md) |

@@ -1,0 +1,184 @@
+/// How the samples of a picture lie in memory, and the way from one form to another.
+///
+/// The arithmetic was found by giving FFmpeg 6.1 on x86-64 pictures made by chance and looking at what its default
+/// scaler returns (bench/check.py). Other processors round in other ways there.
+namespace colour
+
+/// Three planes one behind the other: light and two colours of half the width and height, of half the width only or of the
+/// full size, or red, green and blue.
+@derive(Copy, Eq, Show)
+pub enum Form { Halved, Paired, Full, Rgb }
+
+pub fn Form.bytes(f: Form, w: u64, h: u64) -> u64 { match f { .Halved => w * h + w / 2 * (h / 2) * 2, .Paired => w * h + w / 2 * h * 2, _ => 3 * w * h } }
+
+/// Three planes of red, green and blue as three bytes for each pixel.
+@overflow(wrap)
+pub fn pack(planes: [u8], mut out: [u8]) requires planes.len() == out.len() && out.len() % 3 == 0 {
+    let n = out.len() / 3
+    let (r, g, b) = (planes[0..n], planes[n..2 * n], planes[2 * n..3 * n])
+    for i in 0..n {
+        out[3 * i] = r[i]
+        out[3 * i + 1] = g[i]
+        out[3 * i + 2] = b[i]
+    }
+}
+
+/// The other way.
+@overflow(wrap)
+pub fn unpack(px: [u8], mut out: [u8]) requires px.len() == out.len() && out.len() % 3 == 0 {
+    let n = out.len() / 3
+    for i in 0..n {
+        out[i] = px[3 * i]
+        out[n + i] = px[3 * i + 1]
+        out[2 * n + i] = px[3 * i + 2]
+    }
+}
+
+/// The way from light and colours to red, green and blue, in units of 1/8192.
+@derive(Copy)
+pub struct Mix { light: i32, black: i32, red: i32, blue: i32, green_u: i32, green_v: i32, scaled: bool = false }
+
+/// For a colour space as ffprobe names it. Nothing for spaces that are not known here.
+pub fn Mix.named(space: str, full: bool) -> Option<Mix> {
+    let .Some(m) = frames.Matrix.named(space, if full { "pc" } else { "tv" }) else { return .None }
+    .Some(Mix { light: eighth(m.luma), black: m.black, red: eighth(m.red), blue: eighth(m.blue), green_u: eighth(m.green_u), green_v: eighth(m.green_v) })
+}
+
+/// The same for a picture that comes from a scaler. FFmpeg's scaler goes to red, green and blue in one step and rounds each
+/// row down that it adds, which makes its pictures a little darker. On 6000 flat colours these offsets were the nearest.
+pub fn Mix.behind_scaler(k: Mix) -> Mix { Mix { scaled: true, ..k } }
+
+/// Black and the middle of colours with three bits behind the point.
+fn Mix.black_eighths(k: Mix) -> i16 { (8 * k.black + (if k.scaled { 4 } else { 0 })).to_i16() }
+fn Mix.middle_eighths(k: Mix) -> i16 { if k.scaled { 1027 } else { 1024 } }
+
+priv fn eighth(x: i32) -> i32 { (x + 4) >> 3 }
+
+/// The upper half of a product. With both sides of 16 bits it is one instruction for 16 numbers.
+@inline(always)
+@overflow(wrap)
+fn upper(x: i16, c: i16) -> i16 { ((x.to_i32() * c.to_i32()) >> 16).to_i16() }
+
+@inline(always)
+pub fn limited(x: i16) -> u8 { std.num.clamp(x, 0, 255).to_u8() }
+
+/// One row with colours at half the width, from pixel `from` on. Each product is rounded down by itself.
+@overflow(wrap)
+priv fn halved_rest(k: Mix, from: u64, y: [u8], u: [u8], v: [u8], mut r: [u8], mut g: [u8], mut b: [u8]) {
+    let (light, red, blue, green_u, green_v) = (k.light.to_i16(), k.red.to_i16(), k.blue.to_i16(), k.green_u.to_i16(), k.green_v.to_i16())
+    let (black, middle) = (k.black_eighths(), k.middle_eighths())
+    for i in from..y.len() {
+        let l = upper((y[i].to_i16() << 3) - black, light)
+        let (du, dv) = ((u[i / 2].to_i16() << 3) - middle, (v[i / 2].to_i16() << 3) - middle)
+        r[i] = limited(l + upper(dv, red))
+        g[i] = limited(l + upper(du, green_u) + upper(dv, green_v))
+        b[i] = limited(l + upper(du, blue))
+    }
+}
+
+fn halved_to_rgb(k: Mix, y: [u8], u: [u8], v: [u8], mut r: [u8], mut g: [u8], mut b: [u8]) {
+    halved_steps(k, y, u, v, mut r, mut g, mut b)
+    halved_rest(k, in_steps(y.len()), y, u, v, mut r, mut g, mut b)
+}
+
+/// The top of a 32-bit sum with 22 bits behind the point. The sum is not held back when it leaves the range: a sum of 512
+/// or more turns negative and then counts as black, as in FFmpeg.
+@inline(always)
+@overflow(wrap)
+priv fn top(x: i32) -> u8 { (std.num.clamp(x, 0, 0x3FFF_FFFF) >> 22).to_u8() }
+
+/// One row with colours at the full width. Here the whole sum is rounded.
+@overflow(wrap)
+fn full_to_rgb(k: Mix, y: [u8], u: [u8], v: [u8], mut r: [u8], mut g: [u8], mut b: [u8]) requires r.len() == y.len() && g.len() == y.len() && b.len() == y.len() {
+    let n = y.len()
+    let (us, vs) = (u[0..n], v[0..n])
+    full_steps(k, y, us, vs, mut r, mut g, mut b)
+    for i in n / 16 * 16..n {
+        let l = (((y[i].to_i32() - k.black) * k.light) << 9) + (1 << 21)
+        let (du, dv) = ((us[i].to_i32() - 128) << 9, (vs[i].to_i32() - 128) << 9)
+        r[i] = top(l + dv * k.red)
+        g[i] = top(l + du * k.green_u + dv * k.green_v)
+        b[i] = top(l + du * k.blue)
+    }
+}
+
+/// The way back is that of BT.601 in the narrow range, whatever the film was: factors in units of 1/32768.
+priv const LIGHT: [i32; 3] = [8414, 16519, 3208]
+priv const BLUE: [i32; 3] = [-4865, -9528, 14392]
+priv const RED: [i32; 3] = [14392, -12061, -2332]
+
+/// One sample for each pixel. `middle` is 16 for light and 128 for colours.
+@overflow(wrap)
+priv fn weigh(k: [i32; 3], middle: i32, r: [u8], g: [u8], b: [u8], mut out: [u8]) {
+    let add = (middle << 15) + 256 + (32 << 9)
+    weigh_steps(k, add, r, g, b, mut out)
+    for i in in_steps(out.len())..out.len() { out[i] = ((r[i].to_i32() * k[0] + g[i].to_i32() * k[1] + b[i].to_i32() * k[2] + add) >> 15).to_u8() }
+}
+
+fn light_of(r: [u8], g: [u8], b: [u8], mut out: [u8]) { weigh(LIGHT, 16, r, g, b, mut out) }
+fn blue_of(r: [u8], g: [u8], b: [u8], mut out: [u8]) { weigh(BLUE, 128, r, g, b, mut out) }
+fn red_of(r: [u8], g: [u8], b: [u8], mut out: [u8]) { weigh(RED, 128, r, g, b, mut out) }
+
+/// Weights of eight rows for a colour row of half the height, in units of 1/4096.
+priv const DOWN: [i16; 8] = [-58, -172, 492, 1786, 1786, 492, -172, -58]
+
+/// Colour rows at half the width while they wait for the rows below them.
+struct Halver { rows: Vec<i16>, half: u64, h: u64 }
+
+fn Halver.new(w: u64, h: u64) -> Halver { Halver { rows: Vec.filled(2 * 8 * (w / 2), 0), half: w / 2, h } }
+
+/// A colour for each two pixels beside each other, with 7 bits behind the point.
+@overflow(wrap)
+fn Halver.take(mut s: Halver, y: u64, r: [u8], g: [u8], b: [u8]) {
+    let n = s.half
+    let at = (y & 7) * n
+    pair_steps(BLUE, RED, r, g, b, at, 8 * n, mut s.rows)
+    for i in in_steps(2 * n) / 2..n {
+        let (p, q, t) = (r[2 * i].to_i32() + r[2 * i + 1].to_i32(), g[2 * i].to_i32() + g[2 * i + 1].to_i32(), b[2 * i].to_i32() + b[2 * i + 1].to_i32())
+        s.rows[at + i] = (((p * BLUE[0] + q * BLUE[1] + t * BLUE[2] + (256 << 15) + 512) >> 10) * 2).to_i16()
+        s.rows[8 * n + at + i] = (((p * RED[0] + q * RED[1] + t * RED[2] + (256 << 15) + 512) >> 10) * 2).to_i16()
+    }
+}
+
+/// The output rows that are complete once input row `y` is there.
+fn Halver.ready(s: Halver, y: u64) -> (u64, u64) {
+    let all = s.h / 2
+    if y + 1 == s.h { (if y >= 5 { (y - 5) / 2 + 1 } else { 0 }, all) } else if y >= 4 && y % 2 == 0 { (y / 2 - 2, y / 2 - 1) } else { (0, 0) }
+}
+
+/// Writes colour row `j` of plane `k`. Rows outside of the picture count as the nearest one inside, with their weights
+/// together. Each product loses what is behind the upper 16 bits; only in the last row the sum is exact.
+@inline(never)
+@overflow(wrap)
+fn Halver.give(s: Halver, j: u64, k: u64, mut out: [u8]) {
+    let n = out.len()
+    if n != s.half { return }
+    let place: [u64; 8] = [0; 8]
+    let c: [i16; 8] = [0; 8]
+    let many: u64 = 0
+    for i in 0..8u64 {
+        let y = std.num.clamp((2 * j + i).to_i64() - 3, 0, s.h.to_i64() - 1).to_u64()
+        let at = (8 * k + (y & 7)) * n
+        if many > 0 && place[many - 1] == at { c[many - 1] += DOWN[i] } else {
+            place[many] = at
+            c[many] = DOWN[i]
+            many += 1
+        }
+    }
+    for i in many..8 { place[i] = place[0] }
+    let all = s.rows.view_of()
+    let (a0, a1, a2, a3) = (all[place[0]..place[0] + n], all[place[1]..place[1] + n], all[place[2]..place[2] + n], all[place[3]..place[3] + n])
+    let (a4, a5, a6, a7) = (all[place[4]..place[4] + n], all[place[5]..place[5] + n], all[place[6]..place[6] + n], all[place[7]..place[7] + n])
+    if j + 1 == s.h / 2 {
+        for i in 0..n {
+            let t = a0[i].to_i32() * c[0].to_i32() + a1[i].to_i32() * c[1].to_i32() + a2[i].to_i32() * c[2].to_i32() + a3[i].to_i32() * c[3].to_i32() + a4[i].to_i32() * c[4].to_i32() + a5[i].to_i32() * c[5].to_i32() + a6[i].to_i32() * c[6].to_i32() + a7[i].to_i32() * c[7].to_i32()
+            out[i] = std.num.clamp((t + (64 << 12)) >> 19, 0, 255).to_u8()
+        }
+        return
+    }
+    eight_rows(all, place, c, mut out)
+    for i in in_steps(n)..n {
+        let t = upper(a0[i], c[0]) + upper(a1[i], c[1]) + upper(a2[i], c[2]) + upper(a3[i], c[3]) + upper(a4[i], c[4]) + upper(a5[i], c[5]) + upper(a6[i], c[6]) + upper(a7[i], c[7])
+        out[i] = limited((t + 7) >> 3)
+    }
+}

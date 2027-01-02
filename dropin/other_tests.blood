@@ -1,0 +1,63 @@
+namespace dropin
+
+test "the release of ffmpeg is told by its libraries" {
+    for (text, want) in [
+        ("FFmpeg version 6.1.1-3ubuntu5", 6u64), ("FFmpeg version 9.1-full_build", 9), ("FFmpeg version n7.0.2-static", 7), ("FFmpeg version 10.0", 10),
+        ("libswscale.so.7", 6), ("libswscale.so.10\x00", 9), ("swscale-7.dll", 6), ("SWSCALE swscale-10.dll", 9), ("libswscale.so.6", 5),
+    ] { assert release_in(std.bytes.of_str(text)) == .Some(want) }
+    for text in [
+        "", "FFmpeg version ", "FFmpeg version to the newest one from Git", "FFmpeg version N-118193-gabcdef", "FFmpeg version 2020-01-01-git-abcdef", "FFmpeg version n", "FFmpeg version 6", "FFmpeg version 123.4",
+        "swscale-7.1", "swscale-", "libswscale.so.", "libswscale.a", "sws", "FF",
+    ] { assert release_in(std.bytes.of_str(text)) == .None }
+    // At every place of a step, and behind a text that only begins the same way.
+    for i in 0..70u64 {
+        let d = Vec.filled(i, 'F')
+        d.push_bytes(b"FFmpeg version to sws swscale- libswscale.so.8 FFmpeg version 6.1")
+        assert release_in(d) == .Some(7)
+    }
+}
+
+priv fn put(mut d: Vec<u8>, at: u64, n: u64, bytes: u64) { for i in 0..bytes { d[at + i] = ((n >> (8 * i)) & 255).to_u8() } }
+priv fn put_text(mut d: Vec<u8>, at: u64, t: [u8]) { for i in 0..t.len() { d[at + i] = t[i] } }
+
+test "the texts of a large program are found by its headers" {
+    let elf = Vec.filled(1000, 0u8)
+    put_text(mut elf, 0, b"\x7FELF\x02\x01")
+    put(mut elf, 0x28, 600, 8)
+    put(mut elf, 0x3A, 64, 2)
+    put(mut elf, 0x3C, 3, 2)
+    put(mut elf, 0x3E, 2, 2)
+    put_text(mut elf, 501, b".rodata\x00.shstrtab\x00")
+    put(mut elf, 600 + 64, 1, 4)
+    put(mut elf, 600 + 64 + 0x18, 100, 8)
+    put(mut elf, 600 + 64 + 0x20, 50, 8)
+    put(mut elf, 600 + 128, 9, 4)
+    put(mut elf, 600 + 128 + 0x18, 500, 8)
+    assert texts_of(elf, 999) == (100, 150)
+    assert texts_of(elf, 1000) == (0, 1000)
+    // A size behind the end of the file, and headers that point out of it.
+    put(mut elf, 600 + 64 + 0x20, u64.MAX, 8)
+    assert texts_of(elf, 999) == (100, 1000)
+    for at in [0x28u64, 600 + 128 + 0x18, 600 + 64 + 0x18] {
+        let odd = elf.clone()
+        put(mut odd, at, u64.MAX - 3, 8)
+        assert texts_of(odd, 999) == (0, 0)
+    }
+    let pe = Vec.filled(1000, 0u8)
+    put_text(mut pe, 0, b"MZ")
+    put(mut pe, 0x3C, 128, 4)
+    put_text(mut pe, 128, b"PE\x00\x00")
+    put(mut pe, 128 + 6, 2, 2)
+    put(mut pe, 128 + 20, 240, 2)
+    put_text(mut pe, 392, b".text\x00\x00\x00")
+    put_text(mut pe, 432, b".rdata\x00\x00")
+    put(mut pe, 432 + 16, 64, 4)
+    put(mut pe, 432 + 20, 512, 4)
+    assert texts_of(pe, 999) == (512, 576)
+    for (at, n) in [(0x3Cu64, 0xFFFF_FFF0u64), (0x3C, 990), (128 + 6, 0xFFFF), (432 + 20, 0xFFFF_FFFF)] {
+        let odd = pe.clone()
+        put(mut odd, at, n, if at == 134 { 2 } else { 4 })
+        assert texts_of(odd, 999) == (0, 0)
+    }
+    assert texts_of(Vec.filled(1000, 7u8), 999) == (0, 0)
+}

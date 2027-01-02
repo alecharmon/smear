@@ -716,6 +716,8 @@ pub struct Filters {
     /// The new sides as they were written: numbers or expressions such as `iw/2`; -1 and -2 follow the other side.
     pub size: Option<(str, str)> = .None
     pub filter: scale.Filter = .Bicubic
+    /// All filters of a chain with one for colours.
+    tones: Vec<Node> = []
 }
 
 /// A number as in `30`, `30000/1001`, `1/10`, `0.5` or `23.976`.
@@ -874,14 +876,16 @@ pub fn picture_job(mut c: Command, w: Wish, place: str, mut what: str, mut batch
             }
             // Without a rate ffmpeg keeps the usual distance between pictures, and may repeat or leave out some.
             if f.rate is .None && film.step is .None && most != .Some(1) { fail hand("the pictures of the film come at uneven times") }
-            let (x, y) = f.size_for(shown.w, shown.h)?
+            if !f.tones.is_empty() && paper == .Webp { fail hand("colour filters and a WebP picture") }
+            if !f.tones.is_empty() { film.tone(f.tones, if paper == .Png { .Rgb } else { .Halved }, false, part)? }
+            let (x, y) = if film.chain is .Some(t) { (t.w, t.h) } else { f.size_for(shown.w, shown.h)? }
             to.w = x
             to.h = y
             if paper == .Webp { to.webp_level = .Graphics }
             // A plain 8-bit still bypasses the scaler. When scaling to
             // RGB, newer FFmpeg releases also honour left-sited 4:2:0.
             let resized = shown.w != x || shown.h != y
-            if !many && paper == .Png && !shown.tall && (shown.depth == 10 || resized) {
+            if film.chain is .None && !many && paper == .Png && !shown.tall && (shown.depth == 10 || resized) {
                 let codec = film.movie.tracks[film.track].codec
                 if codec == "h264" || codec == "hevc" {
                     if installed_timing() == .Nearest {
@@ -898,7 +902,7 @@ pub fn picture_job(mut c: Command, w: Wish, place: str, mut what: str, mut batch
                 if film.looks.fields { fail hand("an interlaced contact sheet") }
             }
             film.check_part(part, mut wanted, false)?
-            to.pixel = new_pixel(shown.pixel, shown.w, shown.h, x, y)
+            to.pixel = if film.chain is .Some(t) { t.pixel } else { new_pixel(shown.pixel, shown.w, shown.h, x, y) }
             if pulse.m.info {
                 let page = if ready is .Some(p) { p.clone() } else { page_of_film(c.inputs[0].name, film.movie, input.size)? }
                 let from = page.lines[number].clone()
@@ -925,6 +929,7 @@ pub fn picture_job(mut c: Command, w: Wish, place: str, mut what: str, mut batch
             told.until = if f.rate is .Some((a, z)) { .Some(wanted.behind(n) * 1_000_000 * z / a) } else { .Some(wanted.behind(n) * 1_000_000 * (film.step ?? (1, 25)).0 / (film.step ?? (1, 25)).1) }
         } else {
             if part.seek is .Some(_) || part.skip is .Some(_) || part.long is .Some(_) || f.rate is .Some(_) { fail hand("times are given for a picture") }
+            if !f.tones.is_empty() && (grabbed || many || paper != .Png) { fail hand("colour filters need a single PNG picture as input and output") }
             let spot = Spot { name: "" }
             let taken = std.sys.Clock.wall().ns.to_u64() / 1000
             if grabbed {
@@ -937,6 +942,7 @@ pub fn picture_job(mut c: Command, w: Wish, place: str, mut what: str, mut batch
             if many && sheet.full_jpeg() { fail hand("a gray or 4:4:4 JPEG needs a single PNG output") }
             let original = sheet.clone()
             if geometry is .Some(node) { px = move_rgb(node, mut sheet, px)? }
+            if !f.tones.is_empty() { px = tone_picture(f.tones, mut sheet, px)? }
             let (x, y) = f.size_for(sheet.w, sheet.h)?
             to.w = x
             to.h = y

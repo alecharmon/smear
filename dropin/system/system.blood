@@ -55,6 +55,7 @@ pub shareable extern service Kernel {
     @target(os = "windows") fn win_run_past(path: std.ffi.CStr, @ptr args: [u64], skip: u64, @ptr mut left: [u64]) -> i32 = "smear_win_run_past"
     @target(os = "windows") fn win_is_ordinary(path: std.ffi.CStr) -> i32 = "smear_win_is_ordinary"
     @target(os = "windows") fn win_exit(status: i32) = "smear_win_exit"
+    @target(os = "windows") fn win_machine() -> i32 = "smear_win_machine"
 }
 
 /// Runs the program at `path` with these arguments, the first of which is its own name. Only a failure comes back.

@@ -28,6 +28,8 @@ python dropin\tools\windows_check.py build\smear.exe
 
 - File names can have either slash and a drive letter, such as `C:\film.mp4`.
   `C:film.mp4`, device names and names with a second stream go to FFmpeg.
+- In a filter the colon behind a drive needs a backslash and quotes, as in FFmpeg:
+  `-vf "lut3d='C\:/looks/warm.cube'"`. [Colour filters](colour.md) has more.
 - `NUL` works like `/dev/null` with `-f null`.
 - Windows has no `fork` or `exec`. smear starts itself a second time for the
   job, and stays until FFmpeg has ended when it hands over. The exit status is

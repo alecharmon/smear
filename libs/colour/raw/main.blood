@@ -1,0 +1,111 @@
+/// Takes raw pictures through filters and tells the time, for comparisons (bench/check.py).
+///
+///     colour.raw IN OUT WIDTH HEIGHT FROM TO SPACE RANGE RUNS FILTER...
+///
+/// Pictures are planar: halved (4:2:0), full (4:4:4) or rgb. A filter is its name and its numbers with commas.
+namespace colour.raw
+
+priv fn numbers(s: str) -> Vec<f64> fails { colour.Bad } { [(std.num.parse_f64(x) catch { _ => fail colour.Bad { why: "the number '$x'" } }) for x in s.split(",")] }
+
+priv fn points(s: str) -> Vec<colour.Point> fails { colour.Bad } {
+    let out: Vec<colour.Point> = []
+    if s == "" { return move out }
+    for p in s.split(" ") {
+        let n = numbers(p.replace("/", ","))?
+        out.push(colour.Point { x: n[0], y: n[1] })
+    }
+    out
+}
+
+priv fn form(s: str) -> colour.Form { match s { "halved" => .Halved, "full" => .Full, _ => .Rgb } }
+
+priv fn tool(s: str, w: u64, h: u64) -> colour.Tool needs { std.sys.Fs } fails { colour.Bad } {
+    let at = s.find("=") catch { _ => fail colour.Bad { why: "the filter '$s'" } }
+    let (name, rest) = (s[..at].clone(), s[at + 1..].clone())
+    match name {
+        "levels" => {
+            let n = numbers(rest)?
+            colour.Tool.levels(colour.Levels { contrast: n[0], brightness: n[1], saturation: n[2], gamma: n[3], gamma_r: n[4], gamma_g: n[5], gamma_b: n[6], gamma_weight: n[7] })
+        }
+        "balance" => {
+            let n = numbers(rest)?
+            colour.Tool.balance(colour.Balance { shadows: [n[0], n[1], n[2]], middle: [n[3], n[4], n[5]], highlights: [n[6], n[7], n[8]] })
+        }
+        "sharpen" => {
+            let n = numbers(rest)?
+            colour.Tool.sharpen(colour.Sharpen { across: n[0].to_u64(), down: n[1].to_u64(), amount: n[2] }, colour.Sharpen { across: n[3].to_u64(), down: n[4].to_u64(), amount: n[5] })?
+        }
+        "veil" => {
+            let n = numbers(rest)?
+            colour.Tool.veil(colour.Veil { angle: n[0], x: n[1], y: n[2], back: n[3] != 0.0, grain: n[4] != 0.0 }, w, h)?
+        }
+        "curves" => {
+            let c = rest.split(";")
+            colour.Tool.curves(colour.Curves { red: points(c[0])?, green: points(c[1])?, blue: points(c[2])?, master: points(c[3])? })?
+        }
+        "cube" | "trilinear" | "nearest" => {
+            let d = std.sys.Fs.read(rest) catch { _ => fail colour.Bad { why: "$rest cannot be read" } }
+            colour.Tool.cube(d, match name { "cube" => .Tetrahedral, "nearest" => .Nearest, _ => .Trilinear })?
+        }
+        _ => fail colour.Bad { why: "the filter '$name'" },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() < 9 {
+            std.sys.Stdio.eprintln("colour.raw IN OUT WIDTH HEIGHT FROM TO SPACE RANGE RUNS FILTER...")
+            return 1
+        }
+        try {
+            let (w, h) = (std.num.parse_u64(a[2]) ?? 0, std.num.parse_u64(a[3]) ?? 0)
+            let (from, to, runs) = (form(a[4]), form(a[5]), std.num.parse_u64(a[8]) ?? 1)
+            let .Some(own) = colour.Mix.named(a[6], a[7] == "pc") else { fail colour.Bad { why: "the space ${a[6]}" } }
+            let .Some(plain) = colour.Mix.named("unknown", false) else { fail colour.Bad { why: "no space" } }
+            let tools: Vec<colour.Tool> = []
+            for s in a[9..] { tools.push(tool(s, w, h)?) }
+            let all = std.sys.Fs.read(a[0]) catch { _ => fail colour.Bad { why: "${a[0]} cannot be read" } }
+            let size = from.bytes(w, h)
+            let out = std.bytes.Bytes.new()
+            let (desk, px, other) = (colour.Desk.new(), Vec<u8>.new(), Vec<u8>.new())
+            let (best, count) = (std.u64.MAX, all.len() / size)
+            for _ in 0..runs {
+                out.clear()
+                let spent: u64 = 0
+                for i in 0..count {
+                    px = all.view_of()[i * size..(i + 1) * size].to_vec()
+                    let now = from
+                    let t = std.perf.now_ns()
+                    let (k, mix) = (0u64, own)
+                    while k < tools.len() {
+                        if tools[k].wants() == .Points || (now == .Rgb && tools[k].wants() == .Any) {
+                            let first = k
+                            while k < tools.len() && tools[k].wants() != .Light { k += 1 }
+                            // The next one wants light and colours.
+                            let next = if k == tools.len() { to } else { colour.Form.Halved }
+                            colour.Run { from: now, to: next, mix, w, h }.paint(tools.view_of()[first..k], mut desk, i, mut px, mut other)?
+                            now = next
+                            mix = plain
+                        } else {
+                            tools[k].paint(mut desk, now, w, h, i, mut px)?
+                            k += 1
+                        }
+                    }
+                    if now != to { colour.Run { from: now, to, mix, w, h }.paint([], mut desk, i, mut px, mut other)? }
+                    spent += std.perf.now_ns() - t
+                    out.push_bytes(px)
+                }
+                best = std.num.min(best, spent)
+            }
+            std.sys.Fs.write(a[1], out.into_vec()) catch { _ => fail colour.Bad { why: "${a[1]} cannot be written" } }
+            std.sys.Stdio.eprintln("${best / count / 1000} us for a picture")
+            0
+        } catch {
+            colour.Bad { why } => {
+                std.sys.Stdio.eprintln(why)
+                1
+            }
+        }
+    }
+}

@@ -77,8 +77,8 @@ smear -i input.mp4 -vf scale=-2:480 -c:v libx264 -crf 28 -c:a copy small.mp4
 `-2` lets the scaler choose an even width that preserves the aspect ratio.
 
 Smear applies a phone clip’s quarter-turn rotation before evaluating the
-scale expression. To save a half-size frame or transform a single RGB PNG,
-use one filter per command.
+scale expression. To save a half-size frame or transform a single RGB PNG
+without a colour filter, use one filter per command.
 
 ```sh
 smear -ss 1 -i phone.mp4 -frames:v 1 -vf 'scale=iw/2:-1' half.png
@@ -121,6 +121,18 @@ the output keeps the recording location and drops Android’s own tags.
 Clips with tags from other systems go to FFmpeg, and so do cuts of clips
 with both B-frames and uneven frame times. To generate test clips, run
 `python3 dropin/tools/android_media.py FOLDER`.
+
+## Grade colours
+
+```sh
+smear -i input.mp4 -vf "eq=saturation=1.2:contrast=1.05,colorbalance=rs=.05:bs=-.05,unsharp=5:5:0.5,vignette=PI/5" -pix_fmt yuv420p -c:v libx264 -crf 20 -c:a copy graded.mp4
+smear -i input.mp4 -vf "lut3d=look.cube,format=yuv420p" -c:v libx264 -crf 20 -c:a copy look.mp4
+smear -ss 5 -i input.mp4 -frames:v 1 -vf curves=preset=lighter cover.png
+```
+
+These filters can stand in one chain with `scale`, `crop`, `pad`, `transpose`,
+`hflip`, `vflip`, `setsar` and `fps`. [Colour filters](colour.md) lists the
+options, why `yuv420p` is asked for, and which filters go to an FFmpeg newer than 6.1.
 
 ## Convert audio
 

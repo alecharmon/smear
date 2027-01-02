@@ -42,6 +42,9 @@ SMEAR_SAY=1 smear -i "dual.mov" -map 0:v:1 -frames:v 1 "second.png"
 
 # Resize to 480p, keep the aspect ratio and copy MP4-compatible audio
 SMEAR_SAY=1 smear -i "input.mp4" -vf scale=-2:480 -c:v libx264 -crf 28 -c:a copy "small.mp4"
+
+# Grade colours; keep yuv420p so that players can show the result
+SMEAR_SAY=1 smear -i "input.mp4" -vf "eq=saturation=1.2,colorbalance=rs=.05:bs=-.05,vignette" -pix_fmt yuv420p -c:v libx264 -crf 20 -c:a copy "graded.mp4"
 ```
 
 Stream copy can start at an earlier keyframe. For frame-accurate cuts,

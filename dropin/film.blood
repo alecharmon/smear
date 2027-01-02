@@ -26,6 +26,8 @@ pub struct Film {
     pub sounding: bool
     /// What makes a time of the track one of the presentation: this is added.
     pub shift: i64
+    /// Filters for pictures that become files.
+    chain: Option<Chain> = .None
 }
 
 /// With several video tracks, only a single numbered map picks one.
@@ -288,7 +290,16 @@ priv fn paint_orders(crew: Crew, queue: std.sync.Channel<Order>, s: Sheet, tray:
             }
             crew.give_back(move frame)
             if !fits { fail hand("the pictures change their size") }
-            if !direct || !crop { easel.paint(tray.chain, s.w, s.h, mut px)? }
+            if tray.chain.tones.counts && count > 1 {
+                // Each of the repeated pictures has a number of its own.
+                for k in 1..count {
+                    let again = px.clone()
+                    easel.paint(tray.chain, s.w, s.h, mut again, first + k)?
+                    if tray.canvases.send(Canvas { first: first + k, count: 1, px: move again }) is .Err(_) { fail hand("the encoder ended early") }
+                }
+                count = 1
+            }
+            if !direct || !crop { easel.paint(tray.chain, s.w, s.h, mut px, first)? }
             if tray.canvases.send(Canvas { first, count, px: move px }) is .Err(_) { fail hand("the encoder ended early") }
         }
     }
@@ -361,9 +372,10 @@ priv fn Film.run(f: Film, input: mp4.Input, w: Wanted, quick: bool, front: str, 
     let r = scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         if many > 1 { for _ in 0..many { tasks.push_linear(fork { crew.work(d) }) } }
-        let painting = if sharing { std.num.min(threads, std.num.max(2u64, (threads + 2) / 3)) } else { threads }
+        let toned = !trays.is_empty() && !trays[0].chain.tones.tools.is_empty()
+        let painting = if sharing && !toned { std.num.min(threads, std.num.max(2u64, (threads + 2) / 3)) } else { threads }
         let makers = if to.tile is .Some(_) { 1 } else { std.num.min(painting, w.most ?? painting) }
-        for _ in 0..makers { tasks.push_linear(fork { if trays.len() == 0 { print_orders(crew, queue, f.sheet, f.rotation, to, folder, lead, door, turns, trouble) } else { paint_orders(crew, queue, f.sheet, trays[0], trouble) } }) }
+        for _ in 0..makers { tasks.push_linear(fork { if trays.len() == 0 { print_orders(crew, queue, f.sheet, f.rotation, f.chain, to, folder, lead, door, turns, trouble) } else { paint_orders(crew, queue, f.sheet, trays[0], trouble) } }) }
         let r = try pass_on(f, w, from, crew, mut eyes, late, d, queue, trouble, front, trays, mut pulse)
         std.sync.Channel.close(queue)
         crew.stop()
@@ -411,8 +423,11 @@ fn stage_picture(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoE
     std.sys.Fs.write_all(fd, data)?
 }
 
+/// A picture that is repeated more often under a filter that counts is left to ffmpeg, because all of them are made before one goes out.
+priv const MOST_ALONE: u64 = 64
+
 /// One thread that makes files until there are no more pictures.
-priv fn print_orders(crew: Crew, queue: std.sync.Channel<Order>, s: Sheet, rotation: Rotation, to: Finish, folder: str, lead: u64, door: Option<Door>, turns: Vec<std.sync.Semaphore>, trouble: std.sync.Mutex<str>) needs { std.sys.Fs, std.tasks.Tasks, dropin.system.Kernel } {
+priv fn print_orders(crew: Crew, queue: std.sync.Channel<Order>, s: Sheet, rotation: Rotation, chain: Option<Chain>, to: Finish, folder: str, lead: u64, door: Option<Door>, turns: Vec<std.sync.Semaphore>, trouble: std.sync.Mutex<str>) needs { std.sys.Fs, std.tasks.Tasks, dropin.system.Kernel } {
     let r = try {
         let shown = rotation.display(s)
         let from = shown.clone()
@@ -427,9 +442,13 @@ priv fn print_orders(crew: Crew, queue: std.sync.Channel<Order>, s: Sheet, rotat
             cell.pixels = if to.paper == .Png { .Rgb } else { .Own }
             canvas = t.blank(s, to.paper)
         }
-        let press = Press.new(from, cell)?
-        let turned = Vec<u8>.new()
-        let (raw, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let plain = chain is .Some(_) && to.paper == .Plain
+        let presses: Vec<Press> = if plain { [] } else { [Press.new(if chain is .Some(c) { c.sheet(s) } else { from }, cell)?] }
+        let easel = if chain is .Some(c) { Easel.new(c, shown.w, shown.h)? } else { Easel {} }
+        let (turned, one, two) = (Vec<u8>.new(), Vec<u8>.new(), Vec<u8>.new())
+        let raw = std.bytes.Bytes.new()
+        // More than one when repeated pictures are not alike.
+        let made: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new()]
         loop {
             let got = try queue.recv()
             let o = match move got { .Ok(o) => move o, .Err(_) => break }
@@ -441,47 +460,61 @@ priv fn print_orders(crew: Crew, queue: std.sync.Channel<Order>, s: Sheet, rotat
             if !fits { fail hand("the pictures change their size") }
             if rotation != .Upright { rotation.apply(s, raw.view_of(), mut turned)? }
             let src = if rotation == .Upright { raw.view_of() } else { turned.view_of() }
-            if to.crop is .Some(box) {
+            if chain is .Some(c) {
+                let each = if c.tones.counts { count } else { 1 }
+                if each > MOST_ALONE { fail hand("$each repeated pictures that are not alike") }
+                while made.len() < each { made.push(std.bytes.Bytes.new()) }
+                for k in 0..each {
+                    easel.print(c, shown.w, shown.h, src, first + k, mut one, mut two)?
+                    if plain {
+                        made[k].clear()
+                        if to.framed { made[k].push_str(FRAME) }
+                        made[k].push_bytes(two)
+                    } else { presses[0].make(two, mut made[k])? }
+                }
+            } else if to.crop is .Some(box) {
                 let cut = crop_planes(shown, box, src)?
-                press.make(cut, mut out)?
-            } else { press.make(src, mut out)? }
+                presses[0].make(cut, mut made[0])?
+            } else { presses[0].make(src, mut made[0])? }
             if to.tile is .Some(t) {
-                for i in first..first + count { t.put(i, to, out.view_of(), mut canvas) }
+                for i in first..first + count { t.put(i, to, made[0].view_of(), mut canvas) }
                 continue
             }
+            let alike = made.len() == 1 || count == 1
             if door is .Some(x) {
                 let (mine, next) = (turn % TURNS, (turn + 1) % TURNS)
                 turns[mine].acquire(1)
                 // Whatever happened, the one behind must not wait for ever. It sees the trouble.
-                let code = if trouble.with({ mut t => t != "" }) { 0i32 } else { x.put(front, first, count, out.view_of()) }
+                let code = if trouble.with({ mut t => t != "" }) { 0i32 } else { x.put(front, first, count, made, alike) }
                 if code != 0 { trouble.with { mut t => if t == "" { t = "$SHUT$code" } } }
                 turns[next].release(1)
                 if code != 0 { break }
                 continue
             }
             for i in first..first + count {
+                let out = made[if alike { 0 } else { i - first }].view_of()
                 try {
                     if to.paper == .Plain {
                         let fd = std.sys.Fs.open(folder, .WriteOnly)?
                         defer std.sys.Fs.close_quiet(move fd)
                         // The line in front has the same length whatever the first picture is.
                         if i == 0 && front != "" { let _ = std.sys.Fs.write_at(fd, 0, std.bytes.of_str(front).view_of())? }
-                        let _ = std.sys.Fs.write_at(fd, lead + i * out.len(), out.view_of())?
+                        let _ = std.sys.Fs.write_at(fd, lead + i * out.len(), out)?
                         continue
                     }
                     if to.paper == .Raw {
                         let fd = std.sys.Fs.open("$folder/raw", .WriteOnly)?
                         defer std.sys.Fs.close_quiet(move fd)
-                        let _ = std.sys.Fs.write_at(fd, i * out.len(), out.view_of())?
-                    } else { stage_picture("$folder/$i", out.view_of())? }
+                        let _ = std.sys.Fs.write_at(fd, i * out.len(), out)?
+                    } else { stage_picture("$folder/$i", out)? }
                 } catch { std.sys.IoError { .. } => fail hand("the output cannot be written") }
             }
         }
         if to.tile is .Some(t) {
             let sheet = Sheet { w: t.w, h: t.h, grain: if to.paper == .Png { .Rgb } else { .Planar }, ..s.clone() }
             let final = Press.new(sheet, Finish { w: t.w, h: t.h, tile: .None, ..to })?
-            final.make(canvas, mut out)?
-            stage_picture("$folder/0", out.view_of()) catch { _ => fail hand("the sheet cannot be written") }
+            final.make(canvas, mut made[0])?
+            stage_picture("$folder/0", made[0].view_of()) catch { _ => fail hand("the sheet cannot be written") }
         }
     }
     if r is .Err(Hand { why }) { trouble.with { mut t => if t == "" { t = why.clone() } } }

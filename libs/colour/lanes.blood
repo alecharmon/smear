@@ -1,0 +1,309 @@
+/// Rows of pixels sixteen or thirty-two at a time. Every loop here has a plain twin that takes the last few pixels; both
+/// give the same samples.
+namespace colour
+
+@inline(always)
+@overflow(wrap)
+priv fn wide_low(v: simd<u8, 32>) -> simd<i16, 16> {
+    let x = v.to_array()
+    let r: [i16; 16] = [0; 16]
+    for i in 0..16 { r[i] = x[i].to_i16() }
+    std.simd.i16x16.from_array(r)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wide_high(v: simd<u8, 32>) -> simd<i16, 16> {
+    let x = v.to_array()
+    let r: [i16; 16] = [0; 16]
+    for i in 0..16 { r[i] = x[i + 16].to_i16() }
+    std.simd.i16x16.from_array(r)
+}
+
+/// Each of the first eight values twice, and each of the last eight.
+@inline(always)
+@overflow(wrap)
+priv fn twice(v: simd<i16, 16>) -> (simd<i16, 16>, simd<i16, 16>) {
+    let x = v.to_array()
+    let (r, s): ([i16; 16], [i16; 16]) = ([0; 16], [0; 16])
+    for i in 0..8 {
+        r[2 * i] = x[i]
+        r[2 * i + 1] = x[i]
+        s[2 * i] = x[i + 8]
+        s[2 * i + 1] = x[i + 8]
+    }
+    (std.simd.i16x16.from_array(r), std.simd.i16x16.from_array(s))
+}
+
+/// How many samples of a row of `n` are taken in steps of 32.
+fn in_steps(n: u64) -> u64 { n / 32 * 32 }
+
+/// `((x << 4) * slope >> 16) + offset`, held between 0 and 255.
+@inline(never)
+@overflow(wrap)
+fn line_steps(slope: i16, offset: i16, mut px: [u8]) {
+    let (k, add, four) = (scale.values(slope), scale.values(offset), scale.values(4))
+    let x: u64 = 0
+    while x + 32 <= px.len() {
+        let v = std.simd.u8x32.load(px, x)
+        scale.bytes_of(scale.high(wide_low(v) << four, k) + add, scale.high(wide_high(v) << four, k) + add).store(mut px, x)
+        x += 32
+    }
+}
+
+/// Light with colours at half the width, as red, green and blue.
+@inline(never)
+@overflow(wrap)
+fn halved_steps(k: Mix, y: [u8], u: [u8], v: [u8], mut r: [u8], mut g: [u8], mut b: [u8]) requires r.len() == y.len() && g.len() == y.len() && b.len() == y.len() && u.len() >= y.len() / 2 && v.len() >= y.len() / 2 {
+    let three = scale.values(3)
+    let (light, black, middle) = (scale.values(k.light.to_i16()), scale.values(k.black_eighths()), scale.values(k.middle_eighths()))
+    let (red, blue, green_u, green_v) = (scale.values(k.red.to_i16()), scale.values(k.blue.to_i16()), scale.values(k.green_u.to_i16()), scale.values(k.green_v.to_i16()))
+    let x: u64 = 0
+    while x + 32 <= y.len() {
+        let l = std.simd.u8x32.load(y, x)
+        let (l0, l1) = (scale.high((wide_low(l) << three) - black, light), scale.high((wide_high(l) << three) - black, light))
+        let du = (std.simd.i16x16.widen_u8(std.simd.u8x16.load(u, x / 2)) << three) - middle
+        let dv = (std.simd.i16x16.widen_u8(std.simd.u8x16.load(v, x / 2)) << three) - middle
+        let (r0, r1) = twice(scale.high(dv, red))
+        let (g0, g1) = twice(scale.high(du, green_u) + scale.high(dv, green_v))
+        let (b0, b1) = twice(scale.high(du, blue))
+        scale.bytes_of(l0 + r0, l1 + r1).store(mut r, x)
+        scale.bytes_of(l0 + g0, l1 + g1).store(mut g, x)
+        scale.bytes_of(l0 + b0, l1 + b1).store(mut b, x)
+        x += 32
+    }
+}
+
+/// Two factors in turn.
+@inline(always)
+priv fn pair(a: i32, b: i32) -> simd<i16, 16> {
+    let (x, y) = (a.to_i16(), b.to_i16())
+    std.simd.i16x16.from_array([x, y, x, y, x, y, x, y, x, y, x, y, x, y, x, y])
+}
+
+/// `(x * k0 + y * k1 + z * k2 + add) >> shift` for sixteen values.
+@inline(always)
+@overflow(wrap)
+priv fn weighed(xy: (simd<i16, 16>, simd<i16, 16>), z: (simd<i16, 16>, simd<i16, 16>), k: [i32; 3], add: simd<i32, 8>, shift: simd<i32, 8>) -> simd<i16, 16> {
+    let (a, b) = (pair(k[0], k[1]), pair(k[2], 0))
+    scale.narrow((std.simd.i16x16.madd(xy.0, a) + std.simd.i16x16.madd(z.0, b) + add) >> shift, (std.simd.i16x16.madd(xy.1, a) + std.simd.i16x16.madd(z.1, b) + add) >> shift)
+}
+
+@inline(always)
+priv fn zipped(a: simd<i16, 16>, b: simd<i16, 16>) -> (simd<i16, 16>, simd<i16, 16>) { (scale.zip_low(a, b), scale.zip_high(a, b)) }
+
+/// One weighed sum for each pixel, with 15 bits behind the point.
+@inline(never)
+@overflow(wrap)
+fn weigh_steps(k: [i32; 3], add: i32, r: [u8], g: [u8], b: [u8], mut out: [u8]) requires r.len() == out.len() && g.len() == out.len() && b.len() == out.len() {
+    let (more, shift, none) = (std.simd.i32x8.splat(add), std.simd.i32x8.splat(15), scale.values(0))
+    let x: u64 = 0
+    while x + 32 <= out.len() {
+        let (p, q, s) = (std.simd.u8x32.load(r, x), std.simd.u8x32.load(g, x), std.simd.u8x32.load(b, x))
+        let low = weighed(zipped(wide_low(p), wide_low(q)), zipped(wide_low(s), none), k, more, shift)
+        let high = weighed(zipped(wide_high(p), wide_high(q)), zipped(wide_high(s), none), k, more, shift)
+        scale.bytes_of(low, high).store(mut out, x)
+        x += 32
+    }
+}
+
+/// Neighbours added up.
+@inline(always)
+@overflow(wrap)
+priv fn sums(v: simd<u8, 32>) -> simd<i16, 16> {
+    let x = v.to_array()
+    let r: [i16; 16] = [0; 16]
+    for i in 0..16 { r[i] = x[2 * i].to_i16() + x[2 * i + 1].to_i16() }
+    std.simd.i16x16.from_array(r)
+}
+
+/// Both colours for each pair of pixels, with 7 bits behind the point. `out` has all of one colour and then the other, `gap` apart.
+@inline(never)
+@overflow(wrap)
+fn pair_steps(one: [i32; 3], two: [i32; 3], r: [u8], g: [u8], b: [u8], at: u64, gap: u64, mut out: [i16]) requires g.len() == r.len() && b.len() == r.len() {
+    let (add, shift, none, once) = (std.simd.i32x8.splat((256 << 15) + 512), std.simd.i32x8.splat(10), scale.values(0), scale.values(1))
+    let x: u64 = 0
+    while x + 32 <= r.len() {
+        let xy = zipped(sums(std.simd.u8x32.load(r, x)), sums(std.simd.u8x32.load(g, x)))
+        let z = zipped(sums(std.simd.u8x32.load(b, x)), none)
+        (weighed(xy, z, one, add, shift) << once).store_slice(mut out, at + x / 2)
+        (weighed(xy, z, two, add, shift) << once).store_slice(mut out, at + gap + x / 2)
+        x += 32
+    }
+}
+
+/// Eight rows with a weight each. Every product loses what is behind its upper 16 bits.
+@inline(never)
+@overflow(wrap)
+fn eight_rows(rows: [i16], place: [u64; 8], c: [i16; 8], mut out: [u8]) {
+    let k: [simd<i16, 16>; 8] = [scale.values(0); 8]
+    for i in 0..8 { k[i] = scale.values(c[i]) }
+    let (half, three) = (scale.values(7), scale.values(3))
+    let x: u64 = 0
+    while x + 32 <= out.len() {
+        let (a, b) = (half, half)
+        for i in 0..8 {
+            a = a + scale.high(std.simd.i16x16.load_slice(rows, place[i] + x), k[i])
+            b = b + scale.high(std.simd.i16x16.load_slice(rows, place[i] + x + 16), k[i])
+        }
+        scale.bytes_of(a >> three, b >> three).store(mut out, x)
+        x += 32
+    }
+}
+
+/// The sums of a row along its samples, rounded, and the samples made sharper: `x + (x - mean) * whole + ((x - mean) * rest >> 16)`.
+/// `t` has the sums of the columns with those beyond both edges; `add` is half of what `shift` takes away.
+@inline(never)
+@overflow(wrap)
+fn sharper_steps(t: [u16], c: [u32], add: u16, shift: u16, whole: i16, rest: i16, mut px: [u8]) requires t.len() + 1 >= px.len() + c.len() {
+    let (k, r, half, by) = (scale.values(whole), scale.values(rest), std.simd.u16x16.splat(add), std.simd.u16x16.splat(shift))
+    let x: u64 = 0
+    while x + 32 <= px.len() {
+        let (a, b) = (half, half)
+        for i in 0..c.len() {
+            let weight = std.simd.u16x16.splat(c[i].to_u16())
+            a = a + std.simd.u16x16.load_slice(t, x + i) * weight
+            b = b + std.simd.u16x16.load_slice(t, x + 16 + i) * weight
+        }
+        let v = std.simd.u8x32.load(px, x)
+        let (v0, v1) = (wide_low(v), wide_high(v))
+        let (d0, d1) = (v0 - signed(a >> by), v1 - signed(b >> by))
+        scale.bytes_of(v0 + d0 * k + scale.high(d0, r), v1 + d1 * k + scale.high(d1, r)).store(mut px, x)
+        x += 32
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn signed(v: simd<u16, 16>) -> simd<i16, 16> {
+    let x = v.to_array()
+    let r: [i16; 16] = [0; 16]
+    for i in 0..16 { r[i] = x[i].to_i16() }
+    std.simd.i16x16.from_array(r)
+}
+
+/// Light with colours at the full width, as red, green and blue: eight sums of 32 bits side by side.
+@inline(never)
+@overflow(wrap)
+fn full_steps(k: Mix, y: [u8], u: [u8], v: [u8], mut r: [u8], mut g: [u8], mut b: [u8]) requires r.len() == y.len() && g.len() == y.len() && b.len() == y.len() && u.len() >= y.len() && v.len() >= y.len() {
+    let x: u64 = 0
+    while x + 16 <= y.len() {
+        let (l, du, dv) = (raised(std.simd.u8x16.load(y, x), k.black), raised(std.simd.u8x16.load(u, x), 128), raised(std.simd.u8x16.load(v, x), 128))
+        let (r0, g0, b0) = full_eight(k, l.0, du.0, dv.0)
+        let (r1, g1, b1) = full_eight(k, l.1, du.1, dv.1)
+        tops(r0, r1).store(mut r, x)
+        tops(g0, g1).store(mut g, x)
+        tops(b0, b1).store(mut b, x)
+        x += 16
+    }
+}
+
+/// `(x - less) << 9` for sixteen samples.
+@inline(always)
+@overflow(wrap)
+priv fn raised(v: simd<u8, 16>, less: i32) -> (simd<i32, 8>, simd<i32, 8>) {
+    let x = v.to_array()
+    let (a, b): ([i32; 8], [i32; 8]) = ([0; 8], [0; 8])
+    for i in 0..8 {
+        a[i] = x[i].to_i32()
+        b[i] = x[i + 8].to_i32()
+    }
+    let (m, nine) = (std.simd.i32x8.splat(less), std.simd.i32x8.splat(9))
+    ((std.simd.i32x8.from_array(a) - m) << nine, (std.simd.i32x8.from_array(b) - m) << nine)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn full_eight(k: Mix, l: simd<i32, 8>, du: simd<i32, 8>, dv: simd<i32, 8>) -> (simd<i32, 8>, simd<i32, 8>, simd<i32, 8>) {
+    let by = l * std.simd.i32x8.splat(k.light) + std.simd.i32x8.splat(1 << 21)
+    (by + dv * std.simd.i32x8.splat(k.red), by + du * std.simd.i32x8.splat(k.green_u) + dv * std.simd.i32x8.splat(k.green_v), by + du * std.simd.i32x8.splat(k.blue))
+}
+
+/// What [[top]] makes of one sum.
+@inline(always)
+@overflow(wrap)
+priv fn tops(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<u8, 16> {
+    let (none, most, by) = (std.simd.i32x8.splat(0), std.simd.i32x8.splat(0x3FFF_FFFF), std.simd.i32x8.splat(22))
+    let (x, y) = ((a.max(none).min(most) >> by).to_array(), (b.max(none).min(most) >> by).to_array())
+    let out: [u8; 16] = [0; 16]
+    for i in 0..8 {
+        out[i] = x[i].to_u8()
+        out[i + 8] = y[i].to_u8()
+    }
+    std.simd.u8x16.from_array(out)
+}
+
+/// The same with sums of 32 bits, for weights that are larger together.
+@inline(never)
+@overflow(wrap)
+fn sharper_large_steps(t: [u32], c: [u32], add: u32, shift: u32, whole: i16, rest: i16, mut px: [u8]) requires t.len() + 1 >= px.len() + c.len() {
+    let (k, r, half, by) = (scale.values(whole), scale.values(rest), std.simd.u32x8.splat(add), std.simd.u32x8.splat(shift))
+    let x: u64 = 0
+    while x + 32 <= px.len() {
+        let (a0, a1, a2, a3) = (half, half, half, half)
+        for i in 0..c.len() {
+            let weight = std.simd.u32x8.splat(c[i])
+            a0 = a0 + std.simd.u32x8.load_slice(t, x + i) * weight
+            a1 = a1 + std.simd.u32x8.load_slice(t, x + 8 + i) * weight
+            a2 = a2 + std.simd.u32x8.load_slice(t, x + 16 + i) * weight
+            a3 = a3 + std.simd.u32x8.load_slice(t, x + 24 + i) * weight
+        }
+        let v = std.simd.u8x32.load(px, x)
+        let (v0, v1) = (wide_low(v), wide_high(v))
+        let (d0, d1) = (v0 - joined(a0 >> by, a1 >> by), v1 - joined(a2 >> by, a3 >> by))
+        scale.bytes_of(v0 + d0 * k + scale.high(d0, r), v1 + d1 * k + scale.high(d1, r)).store(mut px, x)
+        x += 32
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn joined(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<i16, 16> {
+    let (x, y) = (a.to_array(), b.to_array())
+    let r: [i16; 16] = [0; 16]
+    for i in 0..8 {
+        r[i] = x[i].to_i16()
+        r[i + 8] = y[i].to_i16()
+    }
+    std.simd.i16x16.from_array(r)
+}
+
+/// The sum of the largest and the smallest of three samples.
+@inline(never)
+@overflow(wrap)
+fn light_steps(r: [u8], g: [u8], b: [u8], mut at: [u16]) requires g.len() == r.len() && b.len() == r.len() && at.len() == r.len() {
+    let x: u64 = 0
+    while x + 32 <= r.len() {
+        let (p, q, t) = (std.simd.u8x32.load(r, x), std.simd.u8x32.load(g, x), std.simd.u8x32.load(b, x))
+        let (high, low) = (p.max(q).max(t), p.min(q).min(t))
+        unsigned(wide_low(high) + wide_low(low)).store_slice(mut at, x)
+        unsigned(wide_high(high) + wide_high(low)).store_slice(mut at, x + 16)
+        x += 32
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn unsigned(v: simd<i16, 16>) -> simd<u16, 16> {
+    let x = v.to_array()
+    let r: [u16; 16] = [0; 16]
+    for i in 0..16 { r[i] = x[i].to_u16() }
+    std.simd.u16x16.from_array(r)
+}
+
+/// Adds to each sample the number that stands at its step.
+@inline(never)
+@overflow(wrap)
+fn shift_steps(add: [i16], at: [u16], mut px: [u8]) requires add.len() == 512 && at.len() == px.len() {
+    let x: u64 = 0
+    while x + 32 <= px.len() {
+        let v = std.simd.u8x32.load(px, x)
+        let (a, b): ([i16; 16], [i16; 16]) = ([0; 16], [0; 16])
+        for i in 0..16 {
+            a[i] = add[(at[x + i] & 511).to_u64()]
+            b[i] = add[(at[x + 16 + i] & 511).to_u64()]
+        }
+        scale.bytes_of(wide_low(v) + std.simd.i16x16.from_array(a), wide_high(v) + std.simd.i16x16.from_array(b)).store(mut px, x)
+        x += 32
+    }
+}

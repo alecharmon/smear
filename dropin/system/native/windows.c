@@ -438,6 +438,16 @@ end:
 }
 
 void smear_win_exit(int32_t status) { ExitProcess((UINT)status); }
+
+// The processor that this program was built for, as the header of its own file tells it (PE Format, "Machine Types"), or 0.
+int32_t smear_win_machine(void) {
+    const BYTE *own = (const BYTE *)GetModuleHandleW(NULL);
+    if (!own) return 0;
+    const IMAGE_DOS_HEADER *front = (const IMAGE_DOS_HEADER *)own;
+    if (front->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    const IMAGE_NT_HEADERS *head = (const IMAGE_NT_HEADERS *)(own + front->e_lfanew);
+    return head->Signature == IMAGE_NT_SIGNATURE ? (int32_t)head->FileHeader.Machine : 0;
+}
 #else
 // Nothing of this is needed elsewhere.
 typedef int smear_win_nothing;

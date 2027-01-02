@@ -60,6 +60,7 @@ Run these commands from the repository root with Blood 0.0.25. Start with [the F
 | `bbjpeg` | read and write JPEG pictures | `blood build jpeg.cli.main --release -o bbjpeg` |
 | `bbwebp` | read and write WebP pictures | `blood build --release webp.main -o bbwebp` |
 | `bbscale` | make raw pictures smaller or larger | `blood build --release scale.main -o bbscale` |
+| `colour-raw` | take raw pictures through [colour filters](colour.md), for comparisons | `blood build libs/colour/raw --release -o colour-raw` |
 | `bbthumbs` | thumbnails and contact sheets from H.264 films | `blood build --release thumbs.cli.main -o bbthumbs` |
 | `bbedit` | crop, turn, flip, border, logo and fade on raw video | `blood build edit.main --release -o bbedit` |
 | `bbtitles` | draw text and subtitles into raw video | `blood build titles.main --release -o bbtitles` |

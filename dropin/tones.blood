@@ -1,0 +1,463 @@
+/// The colour filters of a chain: eq, colorbalance, curves, lut3d, unsharp and vignette (libs/colour).
+///
+/// Some of them work on light and colours, some on red, green and blue, and ffmpeg goes from one to the other only where a filter asks for it. Where it does that decides the samples, so the
+/// same is done here: docs/colour.md tells how the rules were found. What is not written there stays with ffmpeg.
+namespace dropin
+
+/// What a chain knows about the colours that go through it.
+pub struct Tones {
+    /// The colour space of the film as ffprobe names it. A chain without one takes no colour filters.
+    space: str = ""
+    /// What comes out at the end: halved colours for a film, red, green and blue for a PNG file.
+    end: colour.Form = .Halved
+    /// Whether the command tells the samples of the output. Without that ffmpeg keeps full colours behind a filter for red, green and blue, and a film would get 4:4:4.
+    told: bool = false
+    /// The input begins or ends at a time, or its pictures are turned. ffmpeg does that with a filter in front of the others, and that one settles the samples last, as a scaler does.
+    cut: bool = false
+    /// What the files of lut3d hold.
+    cubes: Vec<(str, Vec<u8>)> = []
+    tools: Vec<colour.Tool> = []
+    /// What the next filter gets.
+    form: colour.Form = .Halved
+    /// Behind a filter for red, green and blue, until a filter format settles the samples again.
+    loose: bool = false
+    /// The colours were red, green and blue once. From then on ffmpeg takes them for BT.601 in the narrow range, and says nothing about them in the output.
+    pub turned: bool = false
+    /// Something depends on the number of the picture, such as the grain of a vignette.
+    pub counts: bool = false
+}
+
+/// What kind of filter a name stands for, when it is one for colours.
+fn tone_named(name: str) -> Option<colour.Wants> {
+    match name { "eq" | "unsharp" => .Some(.Light), "colorbalance" | "curves" | "lut3d" => .Some(.Points), "vignette" => .Some(.Any), _ => .None }
+}
+
+/// Whether a chain has a colour filter.
+pub fn toned(nodes: Vec<Node>) -> bool {
+    for n in nodes { if tone_named(n.name) is .Some(_) { return true } }
+    false
+}
+
+/// The rounding of ffmpeg's conversions was measured on x86-64 under Linux and Windows, and its code for other processors rounds in other ways. This program says what it was built for in its own header (ELF,
+/// e_machine).
+priv fn measured_here() -> bool needs { std.sys.Fs, dropin.system.Kernel } {
+    if std.os.target() is .Windows { return dropin.system.is_win_x64() }
+    if std.os.target() is .Linux {
+        let b = first_bytes("/proc/self/exe", 20) catch { _ => return false }
+        return b.len() == 20 && b.view_of()[18] == 0x3E && b.view_of()[19] == 0
+    }
+    false
+}
+
+/// ffmpeg 7.0 and later go back from red, green and blue by the matrix of the film, where 6.1 takes BT.601. What is made here is that of 6.1, so with another ffmpeg at hand the filters for red, green and blue are its job. Without any
+/// there is nobody else to do it.
+priv fn check_release(r: Release, name: str) fails { Hand } {
+    match r {
+        .Missing => ()
+        .Number(n) => if n != 6 { fail hand("$name with FFmpeg $n, because smear has the colours of FFmpeg 6") }
+        .Untold => fail hand("$name with an ffmpeg whose version cannot be read, because smear has the colours of FFmpeg 6"),
+    }
+}
+
+/// Gets a chain ready for colour filters: what the film is like, what comes out at the end, and the files that the filters name.
+fn Chain.open_tones(mut c: Chain, nodes: Vec<Node>, s: Sheet, end: colour.Form, told: bool, part: Span, rotation: Rotation) needs { std.sys.Env, std.sys.Fs, dropin.system.Kernel } fails { Hand } {
+    if !toned(nodes) { return }
+    if !measured_here() { fail hand("colour filters on this processor") }
+    for n in nodes { if tone_named(n.name) == .Some(.Points) {
+        check_release(installed_release(), n.name)?
+        break
+    } }
+    let points = s.grain == .Rgb
+    if !points && (s.grain != .Planar || s.rare() || s.full) { fail hand("colour filters for samples other than 4:2:0 with 8 bits in the narrow range") }
+    c.tones = Tones { space: s.space.clone(), form: if points { .Rgb } else { .Halved }, loose: points, end, told, cut: rotation != .Upright || part.seek is .Some(_) || (part.long is .Some(_) && !part.late) }
+    for n in nodes {
+        if n.name != "lut3d" { continue }
+        let .Some(path) = n.values("file clut interp")?[0].clone() else { fail hand("lut3d without a file") }
+        if !path.lower().ends_with(".cube") || net.is_address(path) { fail hand("the table $path is not a .cube file") }
+        let (fd, input) = open_plain(path)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if input.size > MOST_TABLE { fail hand("the table $path is very large") }
+        let d = piece(fd, 0, input.size)?
+        c.tones.cubes.push((path, d.view_of().to_vec()))
+    }
+}
+
+/// A table with 64 steps takes about 7 MB as text.
+priv const MOST_TABLE: u64 = 64 << 20
+
+/// Whether the samples become red, green and blue before anything asks for light and colours: by the filters that follow, or by what comes out at the end.
+/// `free` says that no filter has settled them yet.
+priv fn points_next(rest: [Node], free: bool, end: colour.Form) -> bool {
+    for n in rest {
+        match tone_named(n.name) {
+            .Some(.Points) => return true
+            .Some(.Light) => if free { return false }
+            .Some(.Any) => ()
+            .None => if n.name == "format" || n.name == "scale" { return false }
+        }
+    }
+    end == .Rgb
+}
+
+/// What happens in front of the first filter. Here the end does not count, because ffmpeg looks at it later still.
+fn Chain.begin_tones(mut c: Chain, nodes: [Node]) fails { Hand } {
+    if c.tones.cut && points_next(nodes, true, .Halved) { c.to_points()? }
+}
+
+/// Adds a colour filter. `rest` are the filters behind it.
+fn Chain.tone(mut c: Chain, n: Node, wants: colour.Wants, rest: [Node]) fails { Hand } {
+    if c.tones.space == "" { fail hand("the filter '${n.name}' is not one of ours here") }
+    let t = n.tool(c) catch { colour.Bad { why } => fail hand(why), Hand { why } => fail hand(why) }
+    match wants {
+        .Points => {
+            c.to_points()?
+            c.tones.loose = true
+        }
+        .Light => if c.tones.form == .Rgb { c.from_points(if points_next(rest, false, c.tones.end) { .Full } else { .Halved })? }
+        .Any => ()
+    }
+    if t.counts() { c.tones.counts = true }
+    let at = c.tones.tools.len()
+    c.tones.tools.push(move t)
+    let form = c.tones.form
+    let points = form == .Rgb
+    // Filters behind each other share one way through the picture.
+    if !c.steps.is_empty() {
+        let s = c.steps[c.steps.len() - 1]
+        if s.deed == .Tone && s.to == form && (s.mix is .Some(_)) == points {
+            s.tools[1] = at + 1
+            c.steps[c.steps.len() - 1] = s
+            return
+        }
+    }
+    c.steps.push(Step { deed: .Tone, w: c.w, h: c.h, from: form, to: form, tools: [at, at + 1], mix: if points { colour.Mix.named("unknown", false) } else { .None } })
+}
+
+/// Makes red, green and blue of what there is.
+fn Chain.to_points(mut c: Chain) fails { Hand } {
+    if c.tones.form != .Rgb { c.pass(.Rgb)? }
+}
+
+/// Goes back to light and colours.
+priv fn Chain.from_points(mut c: Chain, to: colour.Form) fails { Hand } {
+    c.pass(to)?
+    c.tones.turned = true
+    c.tones.space = "unknown"
+}
+
+priv fn Chain.pass(mut c: Chain, to: colour.Form) fails { Hand } {
+    let .Some(mix) = colour.Mix.named(c.tones.space, false) else { fail hand("colours of the kind ${c.tones.space}") }
+    let from = c.tones.form
+    if from == .Paired { mix = mix.behind_scaler() }
+    c.tones.form = to
+    colour.Run { from, to, mix, w: c.w, h: c.h }.check() catch { colour.Bad { why } => fail hand(why) }
+    if !c.steps.is_empty() {
+        let s = c.steps[c.steps.len() - 1]
+        if s.deed == .Tone && s.to == .Rgb {
+            s.to = to
+            c.steps[c.steps.len() - 1] = s
+            return
+        }
+    }
+    let at = c.tones.tools.len()
+    c.steps.push(Step { deed: .Tone, w: c.w, h: c.h, from, to, tools: [at, at], mix: .Some(mix) })
+}
+
+/// At a filter format=yuv420p, and at the end of a film.
+fn Chain.settle(mut c: Chain) fails { Hand } {
+    if c.tones.form == .Rgb { c.from_points(.Halved)? }
+    if c.tones.form != .Halved { fail hand("full colours are made smaller") }
+    c.tones.loose = false
+}
+
+/// Brings the samples to what the output takes.
+fn Chain.end_tones(mut c: Chain, part: Span) fails { Hand } {
+    if c.tones.space == "" { return }
+    // Pictures that are left out behind the filters have their numbers too.
+    if c.tones.counts && part.skip is .Some(_) { fail hand("-ss behind the input together with a filter that counts pictures") }
+    if c.tones.end == .Rgb { c.to_points()? } else {
+        if c.tones.loose && !c.tones.told { fail hand("a filter for red, green and blue without -pix_fmt yuv420p") }
+        c.settle()?
+    }
+}
+
+/// A new size. ffmpeg's scaler gives what the next filter takes, so it may go to red, green and blue on its way.
+fn Chain.size_tones(mut c: Chain, x: u64, y: u64, filter: scale.Filter, rest: [Node]) -> bool fails { Hand } {
+    if c.tones.space == "" { return false }
+    if c.tones.loose || c.tones.form != .Halved { fail hand("a picture of red, green and blue is made larger or smaller") }
+    if !points_next(rest, true, c.tones.end) { return false }
+    if x != c.w || y != c.h {
+        c.steps.push(Step { deed: .Size, w: x, h: y, filter, to: .Paired })
+        c.tones.form = .Paired
+        c.w = x
+        c.h = y
+    }
+    c.to_points()?
+    true
+}
+
+/// Sides and places with halved colours are even. Full ones can be odd, and ffmpeg keeps them so.
+fn Chain.check_even(c: Chain, sides: [f64]) fails { Hand } {
+    if c.tones.form == .Halved { return }
+    for x in sides { if x.to_i64() % 2 != 0 { fail hand("odd sides or places behind a filter for red, green and blue") } }
+}
+
+// --- Backslashes ---
+
+/// What ffmpeg makes of a text up to one of the bytes in `ends`, and where it stopped (ffmpeg-utils(1), "Quoting and escaping"): a backslash takes the next byte as it is, and between two quotes everything is as it is.
+priv fn token(d: [u8], from: u64, ends: str) -> (str, u64) fails { Hand } {
+    let (out, i, quoted): (Vec<u8>, u64, bool) = ([], from, false)
+    while i < d.len() {
+        let x = d[i]
+        if quoted {
+            if x == '\'' { quoted = false } else { out.push(x) }
+        } else if x == '\'' { quoted = true } else if x == '\\' {
+            i += 1
+            if i == d.len() { fail hand("a filter ends with a backslash") }
+            out.push(d[i])
+        } else {
+            for e in std.bytes.of_str(ends).view_of() { if x == e { return (plain_utf8(out)?, i) } }
+            // Blanks at both ends are left out there, unless they are quoted.
+            if (x == ' ' || x == '\t') && (i == from || i + 1 == d.len()) { fail hand("a filter with blanks around a value") }
+            out.push(x)
+        }
+        i += 1
+    }
+    if quoted { fail hand("a filter with an open quote") }
+    (plain_utf8(out)?, i)
+}
+
+priv fn plain_utf8(b: [u8]) -> str fails { Hand } { std.text.from_utf8_slice(b) catch { _ => fail hand("a filter that is not UTF-8") } }
+
+/// Reads a chain with backslashes. Only lut3d may have them, for a path such as `C\:/looks/warm.cube`: the colon behind a drive would end the value otherwise. ffmpeg reads a chain twice, first for the filters and then
+/// for the values of each, and both times takes away quotes and backslashes.
+fn read_escaped(s: str) -> Vec<Node> fails { Hand } {
+    let d: [u8] = s
+    let out: Vec<Node> = []
+    let at: u64 = 0
+    loop {
+        let (once, end) = token(d, at, ",")?
+        let own = s[at..end].clone()
+        if !own.contains("\\") {
+            for n in read_nodes(own)? { out.push(n.clone()) }
+        } else {
+            if !own.starts_with("lut3d=") { fail hand("the filters '$s' have a backslash") }
+            let n = Node { name: "lut3d", given: [], plain: true }
+            let (values, i): (str, u64) = (once[6..].clone(), 0)
+            loop {
+                let (value, stop) = token(values, i, ":")?
+                // The name in front is read before any quote or backslash counts.
+                let raw = values[i..stop].clone()
+                let (key, _) = split_at(raw, "=")
+                if raw.contains("=") && plain_word(key) { n.given.push((key.clone(), value[key.len() + 1..].clone())) } else { n.given.push(("", value)) }
+                if stop == values.len() { break }
+                i = stop + 1
+            }
+            out.push(move n)
+        }
+        if end == d.len() { return move out }
+        at = end + 1
+    }
+}
+
+priv fn plain_word(s: str) -> bool {
+    let b: [u8] = s
+    for x in b { if !((x >= 'a' && x <= 'z') || (x >= '0' && x <= '9') || x == '_') { return false } }
+    b.len() > 0
+}
+
+// --- Values ---
+
+/// A number without names, but for PI.
+priv fn tone_number(t: Option<str>, usual: f64, low: f64, high: f64) -> f64 fails { Hand } {
+    let .Some(s) = t else { return usual }
+    tone_value(s, [], low, high)?
+}
+
+priv fn tone_value(s: str, names: Vec<(str, f64)>, low: f64, high: f64) -> f64 fails { Hand } {
+    // Names are read in small letters only, and ffmpeg knows PI in large ones only.
+    if s.contains("pi") { fail hand("the number '$s' in a filter") }
+    let all = names.clone()
+    all.push(("pi", std.f64.PI))
+    let x = value_of(s.replace("PI", "pi"), all)?
+    if x < low || x > high { fail hand("the number '$s' in a filter") }
+    x
+}
+
+priv fn tone_size(t: Option<str>) -> u64 fails { Hand } {
+    let x = tone_number(t, 5.0, 3.0, 63.0)?
+    if x != std.f64.trunc(x) { fail hand("a part of ${x} pixels") }
+    x.to_u64()
+}
+
+priv fn tone_switch(t: Option<str>, usual: bool) -> bool fails { Hand } {
+    match t.clone() ?? "" { "" => usual, "1" | "true" => true, "0" | "false" => false, x => fail hand("the switch $x of a filter") }
+}
+
+/// Once is enough for what does not change with time.
+priv fn tone_still(t: Option<str>) fails { Hand } {
+    if t is .Some(x) { if x != "init" { fail hand("a filter with eval=$x") } }
+}
+
+/// Points of a curve such as `0/0 0.5/0.6 1/1`.
+priv fn points_of(t: Option<str>) -> Vec<colour.Point> fails { Hand } {
+    let out: Vec<colour.Point> = []
+    let .Some(s) = t else { return move out }
+    for p in s.split(" ") {
+        let (x, y) = split_at(p, "/")
+        if x == "" || y == "" || y.contains("/") { fail hand("the curve '$s'") }
+        out.push(colour.Point { x: tone_number(.Some(x), 0.0, 0.0, 1.0)?, y: tone_number(.Some(y), 0.0, 0.0, 1.0)? })
+    }
+    out
+}
+
+/// The curves that ffmpeg has by name, in the order red, green, blue, all. The points were read out of its output (docs/colour.md).
+priv fn preset_of(name: str) -> [str; 4] fails { Hand } {
+    match name {
+        "none" => ["", "", "", ""],
+        "color_negative" => ["0.129/1 0.466/0.498 0.725/0", "0.109/1 0.301/0.498 0.517/0", "0.098/1 0.235/0.498 0.423/0", ""],
+        "cross_process" => ["0/0 0.25/0.156 0.501/0.501 0.686/0.745 1/1", "0/0 0.25/0.188 0.38/0.501 0.745/0.815 1/0.815", "0/0 0.231/0.094 0.709/0.874 1/1", ""],
+        "darker" => ["", "", "", "0/0 0.5/0.4 1/1"],
+        "increase_contrast" => ["", "", "", "0/0 0.149/0.066 0.831/0.905 0.905/0.98 1/1"],
+        "lighter" => ["", "", "", "0/0 0.4/0.5 1/1"],
+        "linear_contrast" => ["", "", "", "0/0 0.305/0.286 0.694/0.713 1/1"],
+        "medium_contrast" => ["", "", "", "0/0 0.286/0.219 0.639/0.643 1/1"],
+        "negative" => ["", "", "", "0/1 1/0"],
+        "strong_contrast" => ["", "", "", "0/0 0.301/0.196 0.592/0.6 0.686/0.737 1/1"],
+        "vintage" => ["0/0.11 0.42/0.51 1/0.95", "0/0 0.5/0.48 1/1", "0/0.22 0.49/0.44 1/0.8", ""],
+        _ => fail hand("the curves $name"),
+    }
+}
+
+/// The first curve that has points.
+priv fn first_curve(a: Vec<colour.Point>, b: Vec<colour.Point>, c: Vec<colour.Point>) -> Vec<colour.Point> { if !a.is_empty() { a.clone() } else if !b.is_empty() { b.clone() } else { c.clone() } }
+
+/// The filter with its values. Values that change with time, and all that is not known here, stay with ffmpeg.
+priv fn Node.tool(n: Node, c: Chain) -> colour.Tool fails { Hand, colour.Bad } {
+    // ffmpeg reads quotes twice, so that these marks end a value in spite of them.
+    for (_, value) in n.given { if (!n.plain && value.contains(":")) || value != value.trim() { fail hand("the filter ${n.name} with '$value'") } }
+    match n.name {
+        "eq" => {
+            let v = n.values("contrast brightness saturation gamma gamma_r gamma_g gamma_b gamma_weight eval")?
+            tone_still(v[8])?
+            let gammas: Vec<f64> = [tone_number(v[i], 1.0, 0.1, 10.0)? for i in 3..7u64]
+            colour.Tool.levels(colour.Levels {
+                contrast: tone_number(v[0], 1.0, -1000.0, 1000.0)?, brightness: tone_number(v[1], 0.0, -1.0, 1.0)?, saturation: tone_number(v[2], 1.0, 0.0, 3.0)?,
+                gamma: gammas[0], gamma_r: gammas[1], gamma_g: gammas[2], gamma_b: gammas[3], gamma_weight: tone_number(v[7], 1.0, 0.0, 1.0)?,
+            })
+        }
+        "colorbalance" => {
+            let v = n.values("rs gs bs rm gm bm rh gh bh")?
+            let x: Vec<f64> = [tone_number(t, 0.0, -1.0, 1.0)? for t in v]
+            colour.Tool.balance(colour.Balance { shadows: [x[0], x[1], x[2]], middle: [x[3], x[4], x[5]], highlights: [x[6], x[7], x[8]] })
+        }
+        "unsharp" => {
+            let v = n.values("luma_msize_x|lx luma_msize_y|ly luma_amount|la chroma_msize_x|cx chroma_msize_y|cy chroma_amount|ca")?
+            let light = colour.Sharpen { across: tone_size(v[0])?, down: tone_size(v[1])?, amount: tone_number(v[2], 1.0, -2.0, 5.0)? }
+            colour.Tool.sharpen(light, colour.Sharpen { across: tone_size(v[3])?, down: tone_size(v[4])?, amount: tone_number(v[5], 0.0, -2.0, 5.0)? })?
+        }
+        "vignette" => {
+            let v = n.values("angle|a x0 y0 mode eval dither")?
+            tone_still(v[4])?
+            let (w, h) = (c.w.to_f64(), c.h.to_f64())
+            let names: Vec<(str, f64)> = [("w", w), ("h", h)]
+            let back = match v[3].clone() ?? "forward" { "forward" | "0" => false, "backward" | "1" => true, x => fail hand("the filter vignette with mode=$x") }
+            let veil = colour.Veil {
+                angle: tone_value(v[0].clone() ?? "PI/5", names, -10.0, 10.0)?, x: tone_value(v[1].clone() ?? "w/2", names, -1e6, 1e6)?, y: tone_value(v[2].clone() ?? "h/2", names, -1e6, 1e6)?,
+                back, grain: tone_switch(v[5], true)?,
+            }
+            colour.Tool.veil(veil, c.w, c.h)?
+        }
+        "curves" => {
+            let v = n.values("preset master|m red|r green|g blue|b all")?
+            for i in 1..n.given.len() { if n.given[i].0 == "" { fail hand("several curves without names") } }
+            let set = preset_of(v[0].clone() ?? "none")?
+            if v[5] is .Some(_) && v[0] is .Some(_) { fail hand("curves=all together with a preset") }
+            let own = [points_of(v[i])? for i in 1..6u64]
+            let kept: Vec<Vec<colour.Point>> = [points_of(if p == "" { Option<str>.None } else { .Some(p.clone()) })? for p in set]
+            colour.Tool.curves(colour.Curves { red: first_curve(own[1], own[4], kept[0]), green: first_curve(own[2], own[4], kept[1]), blue: first_curve(own[3], own[4], kept[2]), master: first_curve(own[0], kept[3], []) })?
+        }
+        _ => {
+            // A value without a name in the second place is not the interpolation but the option between the two.
+            let v = n.values("file clut interp")?
+            if v[1] is .Some(x) { fail hand("lut3d with clut=$x") }
+            let between: colour.Between = match v[2].clone() ?? "tetrahedral" { "tetrahedral" => .Tetrahedral, "trilinear" => .Trilinear, "nearest" => .Nearest, x => fail hand("lut3d with interp=$x") }
+            let path = v[0].clone() ?? ""
+            for (name, d) in c.tones.cubes { if name == path { return colour.Tool.cube(d, between)? } }
+            fail hand("lut3d without a file")
+        }
+    }
+}
+
+// --- Pictures out of films ---
+
+/// The filters of a picture, when there is one for colours among them.
+fn tone_filters(s: str) -> Option<Filters> fails { Hand } {
+    let some = false
+    for name in ["eq", "unsharp", "colorbalance", "curves", "lut3d", "vignette"] { if s.contains(name) { some = true } }
+    if !some { return .None }
+    let nodes = read_nodes(s)?
+    if !toned(nodes) { return .None }
+    let f = Filters {}
+    for n in nodes { if n.name == "fps" { f.rate = .Some(fraction_of(n.values("fps")?[0].clone() ?? "25")?) } }
+    f.tones = move nodes
+    .Some(move f)
+}
+
+/// Every picture of the film goes through these filters before it is written.
+fn Film.tone(mut f: Film, nodes: Vec<Node>, end: colour.Form, told: bool, part: Span) needs { std.sys.Env, std.sys.Fs, dropin.system.Kernel } fails { Hand } {
+    let s = f.rotation.display(f.sheet)
+    let c = Chain.new(s.w, s.h, s.pixel)
+    c.open_tones(nodes, s, end, told, part, f.rotation)?
+    c.add(nodes)?
+    c.end_tones(part)?
+    f.chain = .Some(move c)
+}
+
+/// Takes a picture of red, green and blue through a chain, for a PNG file.
+fn tone_picture(nodes: Vec<Node>, mut s: Sheet, px: [u8]) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, dropin.system.Kernel } fails { Hand } {
+    if s.grain != .Rgb { fail hand("colour filters for a picture with transparency or other colours") }
+    let c = Chain.new(s.w, s.h, s.pixel)
+    c.open_tones(nodes, s, .Rgb, false, Span {}, .Upright)?
+    c.add(nodes)?
+    c.end_tones(Span {})?
+    let easel = Easel.new(c, s.w, s.h)?
+    let (planes, one, two): (Vec<u8>, Vec<u8>, Vec<u8>) = (Vec.zeroed_u8(px.len()), [], [])
+    colour.unpack(px, mut planes)
+    easel.print(c, s.w, s.h, planes, 0, mut one, mut two)?
+    s.w = c.w
+    s.h = c.h
+    s.pixel = c.pixel
+    two
+}
+
+/// What the pictures are like when they come out.
+fn Chain.sheet(c: Chain, s: Sheet) -> Sheet {
+    Sheet { w: c.w, h: c.h, grain: if c.tones.form == .Rgb { .Rgb } else { .Planar }, space: c.tones.space.clone(), pixel: c.pixel, full: s.full }
+}
+
+/// Takes a picture through the chain as a file or a pipe gets it, with the three bytes of a pixel beside each other.
+fn Easel.print(mut e: Easel, c: Chain, w: u64, h: u64, src: [u8], number: u64, mut px: Vec<u8>, mut out: Vec<u8>) fails { Hand } {
+    if px.len() != src.len() { px = Vec.zeroed_u8(src.len()) }
+    let _ = std.slice.copy_bytes(mut px, src)
+    e.paint(c, w, h, mut px, number)?
+    if c.tones.form != .Rgb {
+        std.mem.swap(mut px, mut out)
+        return
+    }
+    if out.len() != px.len() { out = Vec.zeroed_u8(px.len()) }
+    colour.pack(px, mut out)
+}
+
+// --- One thread's work ---
+
+/// Memory for the colour filters of one thread.
+pub struct Palette { desk: colour.Desk = colour.Desk.new(), chroma: Vec<u8> = [] }
+
+/// `number` counts the pictures that went through the chain before.
+fn Palette.tone(mut p: Palette, c: Chain, s: Step, number: u64, mut px: Vec<u8>, mut other: Vec<u8>) fails { Hand } {
+    let tools = c.tones.tools[s.tools[0]..s.tools[1]]
+    try {
+        if s.mix is .Some(mix) { colour.Run { from: s.from, to: s.to, mix, w: s.w, h: s.h }.paint(tools, mut p.desk, number, mut px, mut other)? } else { for t in tools { t.paint(mut p.desk, s.from, s.w, s.h, number, mut px)? } }
+    } catch { colour.Bad { why } => fail hand(why) }
+}

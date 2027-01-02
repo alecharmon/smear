@@ -1,0 +1,141 @@
+/// Tables for single samples: contrast, brightness, saturation and gamma on light and colours, and curves on red, green and blue.
+namespace colour
+
+/// What the filter eq takes, with its usual values. FFmpeg keeps them in 32 bits, which decides some roundings.
+pub struct Levels {
+    pub contrast: f64 = 1.0
+    pub brightness: f64 = 0.0
+    pub saturation: f64 = 1.0
+    pub gamma: f64 = 1.0
+    pub gamma_r: f64 = 1.0
+    pub gamma_g: f64 = 1.0
+    pub gamma_b: f64 = 1.0
+    pub gamma_weight: f64 = 1.0
+}
+
+/// What happens to the samples of one plane: nothing, a slope and an offset, or a table.
+@derive(Copy, Eq)
+enum Way { Same, Line, Table }
+
+struct Level { way: Way, slope: i32 = 4096, offset: i32 = 0, table: Vec<u8> = [] }
+
+priv fn near(x: f64) -> f64 { x.to_f32().to_f64() }
+
+/// Contrast turns around the middle; then comes brightness, then gamma.
+@overflow(wrap)
+priv fn Level.of(contrast: f64, brightness: f64, gamma: f64, weight: f64) -> Level {
+    if contrast == 1.0 && brightness == 0.0 && gamma == 1.0 { return Level { way: .Same } }
+    if gamma == 1.0 && std.f64.abs(contrast) < 7.9 {
+        // Brightness counts in hundredths here.
+        let slope = std.f64.trunc(contrast * 4096.0).to_i32()
+        let step = std.f64.trunc(100.0 * brightness + 100.0).to_i32()
+        return Level { way: .Line, slope, offset: step * 511 / 200 - 128 - slope / 32 }
+    }
+    let t: Vec<u8> = Vec.zeroed_u8(256)
+    for i in 0..256u64 {
+        let v = contrast * (i.to_f64() / 255.0 - 0.5) + 0.5 + brightness
+        if v <= 0.0 { continue }
+        v = v * (1.0 - weight) + std.f64.pow(v, 1.0 / gamma) * weight
+        t[i] = if v >= 1.0 { 255u8 } else { (256.0 * v).to_u8() }
+    }
+    Level { way: .Table, table: move t }
+}
+
+/// One for light and one for each colour.
+fn Levels.planes(l: Levels) -> Vec<Level> {
+    let (g, weight, turn) = (near(l.gamma_g), near(l.gamma_weight), near(l.saturation))
+    [
+        Level.of(near(l.contrast), near(l.brightness), near(near(l.gamma) * g), weight)
+        Level.of(turn, 0.0, near(std.f64.sqrt(near(l.gamma_b) / g)), weight)
+        Level.of(turn, 0.0, near(std.f64.sqrt(near(l.gamma_r) / g)), weight)
+    ]
+}
+
+@inline(never)
+@overflow(wrap)
+fn Level.apply(l: Level, mut px: [u8]) {
+    let n = px.len()
+    match l.way {
+        .Same => ()
+        .Line => {
+            let (k, add) = (l.slope.to_i16(), l.offset.to_i16())
+            line_steps(k, add, mut px)
+            for i in in_steps(n)..n { px[i] = limited(upper(px[i].to_i16() << 4, k) + add) }
+        }
+        .Table => look_up(l.table, mut px)
+    }
+}
+
+@inline(never)
+fn look_up(table: [u8], mut px: [u8]) {
+    let t = table[0..256]
+    for i in 0..px.len() { px[i] = t[px[i].to_u64()] }
+}
+
+/// A point of a curve, both sides from 0 to 1.
+@derive(Copy, Eq)
+pub struct Point { pub x: f64, pub y: f64 }
+
+priv fn place_of(x: f64) -> u64 { std.f64.trunc(x * 255.0).to_u64() }
+
+/// The natural cubic spline through the points, as a table. The points go up in x and lie at least one step apart.
+/// Before the first and from the last one on the curve is level; one point alone makes one colour of everything.
+fn table_of(points: [Point]) -> Vec<u8> fails { Bad } {
+    let n = points.len()
+    if n == 0 || n > 64 { fail bad("a curve of $n points") }
+    for i in 0..n {
+        let p = points[i]
+        if !(p.x >= 0.0 && p.x <= 1.0 && p.y >= 0.0 && p.y <= 1.0) { fail bad("a point of a curve outside of 0 to 1") }
+        if i > 0 { if place_of(p.x) <= place_of(points[i - 1].x) { fail bad("two points of a curve at one place") } }
+    }
+    let out: Vec<u8> = Vec.zeroed_u8(256)
+    if n == 1 {
+        for i in 0..256u64 { out[i] = held(points[0].y) }
+        return move out
+    }
+    // Second derivatives from a system with three diagonals; they are zero at both ends.
+    let bend: Vec<f64> = Vec.filled(n, 0.0)
+    let (over, right): (Vec<f64>, Vec<f64>) = (Vec.filled(n, 0.0), Vec.filled(n, 0.0))
+    for i in 1..n - 1 {
+        let (a, p, b) = (points[i - 1], points[i], points[i + 1])
+        let (h, k) = (p.x - a.x, b.x - p.x)
+        let d = 2.0 * (h + k) - h * over[i - 1]
+        over[i] = k / d
+        right[i] = (6.0 * ((b.y - p.y) / k - (p.y - a.y) / h) - h * right[i - 1]) / d
+    }
+    for j in 2..n {
+        let i = n - j
+        bend[i] = right[i] - over[i] * bend[i + 1]
+    }
+    for i in 0..place_of(points[0].x) { out[i] = held(points[0].y) }
+    for i in 0..n - 1 {
+        let (p, q) = (points[i], points[i + 1])
+        let h = q.x - p.x
+        let slope = (q.y - p.y) / h - h * bend[i] / 2.0 - h * (bend[i + 1] - bend[i]) / 6.0
+        let (from, to) = (place_of(p.x), place_of(q.x))
+        for x in from..to + 1 {
+            let t = (x - from).to_f64() / 255.0
+            out[x] = held(p.y + slope * t + bend[i] / 2.0 * t * t + (bend[i + 1] - bend[i]) / (6.0 * h) * t * t * t)
+        }
+    }
+    for i in place_of(points[n - 1].x)..256 { out[i] = held(points[n - 1].y) }
+    out
+}
+
+priv fn held(y: f64) -> u8 { std.f64.clamp(y * 255.0, 0.0, 255.0).to_u8() }
+
+/// Curves for red, green and blue, and one that all of them go through afterwards. No points leave a colour as it is.
+pub struct Curves { pub red: Vec<Point> = [], pub green: Vec<Point> = [], pub blue: Vec<Point> = [], pub master: Vec<Point> = [] }
+
+fn Curves.tables(c: Curves) -> Vec<Vec<u8>> fails { Bad } {
+    let same: Vec<u8> = [i.to_u8() for i in 0..256u64]
+    let last = if c.master.is_empty() { same.clone() } else { table_of(c.master)? }
+    let out: Vec<Vec<u8>> = []
+    for k in 0..3u64 {
+        let points: [Point] = match k { 0 => c.red, 1 => c.green, _ => c.blue }
+        let t = if points.len() == 0 { same.clone() } else { table_of(points)? }
+        for i in 0..256u64 { t[i] = last[t[i].to_u64()] }
+        out.push(move t)
+    }
+    out
+}

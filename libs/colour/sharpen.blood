@@ -1,0 +1,132 @@
+/// Sharpening and softening: the difference between a sample and the mean around it, times an amount, goes on top.
+namespace colour
+
+/// The weights of the mean are binomial, `across` by `down` of them, both odd. An amount below zero makes a plane softer.
+@derive(Copy)
+pub struct Sharpen { pub across: u64 = 5, pub down: u64 = 5, pub amount: f64 = 0.0 }
+
+priv fn weights(n: u64) -> Vec<u32> {
+    let out: Vec<u32> = [1]
+    for i in 1..n { out.push((out[i - 1].to_u64() * (n - i) / i).to_u32()) }
+    out
+}
+
+fn Sharpen.check(s: Sharpen) fails { Bad } {
+    for n in [s.across, s.down] { if n < 3 || n > 13 || n % 2 == 0 { fail bad("a mean of ${s.across} by ${s.down} samples") } }
+    if !(s.amount >= -2.0 && s.amount <= 5.0) { fail bad("sharpening by ${s.amount}") }
+}
+
+/// Input rows that are still needed after they have been written over, and a row of sums. The sums are longer than a row
+/// by half the weights on each side.
+struct Grinder { kept: Vec<u8> = [], small: Vec<u16> = [], large: Vec<u32> = [] }
+
+/// Changes a plane in its place. Beyond the edges the nearest sample counts.
+fn Sharpen.apply(s: Sharpen, mut g: Grinder, w: u64, h: u64, mut px: [u8]) {
+    let by = std.f64.trunc(s.amount.to_f32().to_f64() * 65536.0).to_i32()
+    if by == 0 || w == 0 { return }
+    let (down, across) = (weights(s.down), weights(s.across))
+    let (up, side) = (s.down / 2, s.across / 2)
+    if g.kept.len() < s.down * w { g.kept = Vec.zeroed_u8(s.down * w) }
+    let long = w + 2 * side
+    let shift = (s.across + s.down - 2).to_u32()
+    // With 8 bits of weights a sum and its rounding stay below 2^16.
+    let narrow = shift <= 8
+    if narrow { if g.small.len() < long { g.small = Vec.filled(long, 0) } } else if g.large.len() < long { g.large = Vec.filled(long, 0) }
+    // Row y lies at y % down. Rows up to `up` below the one that is made have been read.
+    for y in 0..std.num.min(up, h) { let _ = std.slice.copy_bytes(mut g.kept.slice_mut(y * w, (y + 1) * w), px[y * w..(y + 1) * w]) }
+    for y in 0..h {
+        if y + up < h {
+            let slot = (y + up) % s.down
+            let _ = std.slice.copy_bytes(mut g.kept.slice_mut(slot * w, (slot + 1) * w), px[(y + up) * w..(y + up + 1) * w])
+        }
+        let rows: [u64; 13] = [0; 13]
+        for k in 0..s.down { rows[k] = std.num.clamp((y + k).to_i64() - up.to_i64(), 0, h.to_i64() - 1).to_u64() % s.down * w }
+        if narrow {
+            sum_down(g.kept, rows, down, mut g.small.slice_mut(side, side + w))
+            widen_edges(side, w, mut g.small)
+            finish(g.small, across, by, shift, mut px[y * w..(y + 1) * w])
+        } else {
+            sum_down_large(g.kept, rows, down, mut g.large.slice_mut(side, side + w))
+            for i in 0..side {
+                g.large[i] = g.large[side]
+                g.large[side + w + i] = g.large[side + w - 1]
+            }
+            finish_large(g.large, across, by, shift, mut px[y * w..(y + 1) * w])
+        }
+    }
+}
+
+priv fn widen_edges(side: u64, w: u64, mut t: Vec<u16>) {
+    for i in 0..side {
+        t[i] = t[side]
+        t[side + w + i] = t[side + w - 1]
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn sum_down(kept: [u8], rows: [u64; 13], c: [u32], mut out: [u16]) {
+    let w = out.len()
+    if c.len() == 5 {
+        let (a, b, m, d, e) = (kept[rows[0]..rows[0] + w], kept[rows[1]..rows[1] + w], kept[rows[2]..rows[2] + w], kept[rows[3]..rows[3] + w], kept[rows[4]..rows[4] + w])
+        for i in 0..w { out[i] = a[i].to_u16() + e[i].to_u16() + 4 * (b[i].to_u16() + d[i].to_u16()) + 6 * m[i].to_u16() }
+        return
+    }
+    for i in 0..w { out[i] = 0 }
+    for k in 0..c.len() {
+        let from = kept[rows[k]..rows[k] + w]
+        let by = c[k].to_u16()
+        for i in 0..w { out[i] = out[i] + from[i].to_u16() * by }
+    }
+}
+
+/// A sample and what is on top of it. The amount is split into a whole number and a rest, so that 16-bit products do.
+@inline(always)
+@overflow(wrap)
+priv fn sharper(x: u8, mean: u16, whole: i16, rest: i16) -> u8 {
+    let d = x.to_i16() - mean.to_i16()
+    limited(x.to_i16() + d * whole + upper(d, rest))
+}
+
+priv fn halves(by: i32) -> (i16, i16) {
+    let rest = by & 0xFFFF
+    let low = if rest >= 32768 { rest - 65536 } else { rest }
+    (((by - low) >> 16).to_i16(), low.to_i16())
+}
+
+/// Thirty-two samples at a time, and the last ones one by one.
+@overflow(wrap)
+priv fn finish(t: [u16], c: [u32], by: i32, shift: u32, mut out: [u8]) {
+    let (whole, rest) = halves(by)
+    let bits = shift.to_u16()
+    let half: u16 = 1 << (bits - 1)
+    sharper_steps(t, c, half, bits, whole, rest, mut out)
+    for x in in_steps(out.len())..out.len() {
+        let sum = half
+        for k in 0..c.len() { sum = sum + t[x + k] * c[k].to_u16() }
+        out[x] = sharper(out[x], sum >> bits, whole, rest)
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn sum_down_large(kept: [u8], rows: [u64; 13], c: [u32], mut out: [u32]) {
+    let w = out.len()
+    for i in 0..w { out[i] = 0 }
+    for k in 0..c.len() {
+        let from = kept[rows[k]..rows[k] + w]
+        for i in 0..w { out[i] = out[i] + from[i].to_u32() * c[k] }
+    }
+}
+
+@overflow(wrap)
+priv fn finish_large(t: [u32], c: [u32], by: i32, shift: u32, mut out: [u8]) {
+    let (whole, rest) = halves(by)
+    let half: u32 = 1 << (shift - 1)
+    sharper_large_steps(t, c, half, shift, whole, rest, mut out)
+    for x in in_steps(out.len())..out.len() {
+        let sum = half
+        for k in 0..c.len() { sum = sum + t[x + k] * c[k] }
+        out[x] = sharper(out[x], (sum >> shift).to_u16(), whole, rest)
+    }
+}

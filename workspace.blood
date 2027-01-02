@@ -16,6 +16,8 @@ Workspace {
         "libs/capture/border",
         "libs/capture/cli",
         "libs/capture/fuzz",
+        "libs/colour",
+        "libs/colour/raw",
         "libs/convert",
         "libs/dts",
         "libs/edit",

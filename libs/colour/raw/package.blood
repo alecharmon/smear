@@ -1,0 +1,9 @@
+// The command is a package of its own, so that a project that fetches the library does not check it.
+Package {
+    name: "colour.raw"
+    entry: "colour.raw.main"
+    deps: [
+        Dep { name: "colour", caps: [.Fs, .Stdio, .Env, .Scheduler, .Process] }
+    ]
+    caps: [.Fs, .Stdio, .Env, .Scheduler, .Process]
+}

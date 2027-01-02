@@ -1,0 +1,134 @@
+/// Colour balance: adds to red, green and blue, with more or less weight by how light the pixel is.
+namespace colour
+
+/// Shifts of red, green and blue from -1 to 1, for shadows, midtones and highlights.
+@derive(Copy)
+pub struct Balance { pub shadows: [f64; 3] = [0.0; 3], pub middle: [f64; 3] = [0.0; 3], pub highlights: [f64; 3] = [0.0; 3] }
+
+/// Lightness is the largest and the smallest of the three together, so there are 511 steps.
+const STEPS: u64 = 511
+
+/// What is added to one colour at each step. Where adding a whole number does not say it all, there is a table for each
+/// step and sample.
+struct Shift { same: bool, by: [f32; 3] = [0.0; 3], add: Vec<i16> = [], table: Vec<u8> = [], split: Vec<bool> = [] }
+
+priv fn held32(x: f32) -> f32 { std.f32.clamp(x, 0.0, 1.0) }
+
+/// A sample at a lightness from 0 to 2. Shadows and highlights fade over a quarter around a third and two thirds of the
+/// lower half; that was read off the output for single shifts.
+@inline(always)
+priv fn shifted(by: [f32; 3], light: f32, v: u64) -> u8 {
+    let (width, edge, most): (f32, f32, f32) = (0.25, 0.333, 0.7)
+    let s = by[0] * held32((edge - light) / width + 0.5) * most
+    let m = by[1] * held32((light - edge) / width + 0.5) * held32((1.0 - light - edge) / width + 0.5) * most
+    let h = by[2] * held32((light + edge - 1.0) / width + 0.5) * most
+    std.f32.round_ties_even(held32(v.to_f32() / 255.0 + s + m + h) * 255.0).to_u8()
+}
+
+priv fn lightness(high: u64, low: u64) -> f32 { high.to_f32() / 255.0 + low.to_f32() / 255.0 }
+
+/// The lightnesses at each step. In 32 bits the sum of two samples can differ in the last place from that of two others
+/// with the same whole sum.
+priv fn lights() -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = [[] for _ in 0..STEPS]
+    for high in 0..256u64 { for low in 0..high + 1 {
+        let x = lightness(high, low)
+        if !out[high + low].contains(x) { out[high + low].push(x) }
+    } }
+    out
+}
+
+fn Balance.shifts(b: Balance) -> Vec<Shift> {
+    let out: Vec<Shift> = []
+    let all = lights()
+    for c in 0..3u64 {
+        let by = [b.shadows[c].to_f32(), b.middle[c].to_f32(), b.highlights[c].to_f32()]
+        if by[0] == 0.0 && by[1] == 0.0 && by[2] == 0.0 {
+            out.push(Shift { same: true })
+            continue
+        }
+        let t: Vec<u8> = Vec.zeroed_u8(STEPS * 256)
+        let x = Shift { same: false, by, add: Vec.filled(512, 0), split: Vec.filled(512, false) }
+        let (plain, whole) = (true, true)
+        for step in 0..STEPS {
+            // The smallest and the largest sample that a pixel of this lightness can have.
+            let (low, high) = (if step > 255 { step - 255 } else { 0 }, std.num.min(step, 255))
+            let add: Option<i32> = .None
+            for v in low..high + 1 {
+                let y = shifted(by, all[step][0], v)
+                t[step * 256 + v] = y
+                for other in 1..all[step].len() { if shifted(by, all[step][other], v) != y { x.split[step] = true } }
+                // A sample in the middle of the range tells the number.
+                if add is .None && y > 0 && y < 255 { add = .Some(y.to_i32() - v.to_i32()) }
+            }
+            if x.split[step] { whole = false }
+            // All black or all white: any number that is large enough does.
+            let n = add ?? (if t[step * 256 + low] == 0 { -255 } else { 255 })
+            for v in low..high + 1 { if t[step * 256 + v].to_i32() != std.num.clamp(v.to_i32() + n, 0, 255) { plain = false } }
+            x.add[step] = n.to_i16()
+        }
+        if !plain || !whole { x.table = move t }
+        if whole { x.split = [] }
+        out.push(move x)
+    }
+    out
+}
+
+/// Changes one row. `steps` is room for a lightness of each pixel.
+@inline(never)
+@overflow(wrap)
+fn balance_row(shifts: [Shift], mut steps: Vec<u16>, mut r: [u8], mut g: [u8], mut b: [u8]) {
+    let n = r.len()
+    let at: [u16] = steps.slice_mut(0, n)
+    {
+        let (x, y, z) = (r[0..n], g[0..n], b[0..n])
+        light_steps(x, y, z, mut at)
+        for i in in_steps(n)..n {
+            let high = std.num.max(std.num.max(x[i], y[i]), z[i])
+            let low = std.num.min(std.num.min(x[i], y[i]), z[i])
+            at[i] = high.to_u16() + low.to_u16()
+        }
+    }
+    // The few lightnesses at which the step does not decide are worked out before the samples change.
+    for c in 0..3u64 { if !shifts[c].split.is_empty() {
+        balance_pixels(shifts, at, mut r, mut g, mut b)
+        return
+    } }
+    shifts[0].apply(at, mut r)
+    shifts[1].apply(at, mut g)
+    shifts[2].apply(at, mut b)
+}
+
+@inline(never)
+priv fn balance_pixels(shifts: [Shift], at: [u16], mut r: [u8], mut g: [u8], mut b: [u8]) {
+    for i in 0..r.len() {
+        let (x, y, z) = (r[i], g[i], b[i])
+        let light = lightness(std.num.max(std.num.max(x, y), z).to_u64(), std.num.min(std.num.min(x, y), z).to_u64())
+        r[i] = shifts[0].pixel(at[i].to_u64(), light, x)
+        g[i] = shifts[1].pixel(at[i].to_u64(), light, y)
+        b[i] = shifts[2].pixel(at[i].to_u64(), light, z)
+    }
+}
+
+@inline(always)
+priv fn Shift.pixel(s: Shift, step: u64, light: f32, v: u8) -> u8 {
+    if s.same { return v }
+    if !s.split.is_empty() { if s.split[step] { return shifted(s.by, light, v.to_u64()) } }
+    if s.table.is_empty() { limited(v.to_i16() + s.add[step]) } else { s.table[step * 256 + v.to_u64()] }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Shift.apply(s: Shift, at: [u16], mut px: [u8]) {
+    if s.same { return }
+    let n = px.len()
+    let steps = at[0..n]
+    if s.table.is_empty() {
+        let add = s.add.view_of()[0..512]
+        shift_steps(add, steps, mut px)
+        for i in in_steps(n)..n { px[i] = limited(px[i].to_i16() + add[(steps[i] & 511).to_u64()]) }
+        return
+    }
+    let t = s.table.view_of()
+    for i in 0..n { px[i] = t[steps[i].to_u64() * 256 + px[i].to_u64()] }
+}

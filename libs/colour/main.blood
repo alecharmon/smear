@@ -1,0 +1,208 @@
+/// Colour filters for pictures of 8 bits. Each [[Tool]] does to samples what the FFmpeg filter of the same purpose does.
+///
+/// [[Tool.paint]] works on light and colours in their place. A [[Run]] takes a picture to red, green and blue, through any number
+/// of tools, and back, one row after the other, so that only a few rows are in memory twice.
+namespace colour
+
+/// Why something is not done here.
+pub struct Bad { pub why: str }
+
+fn bad(why: str) -> Bad { Bad { why: why.clone() } }
+
+/// What a filter works on.
+@derive(Copy, Eq)
+pub enum Wants { Light, Points, Any }
+
+priv enum Work {
+    Levels(Vec<Level>)
+    Curves(Vec<Vec<u8>>)
+    Balance(Vec<Shift>)
+    /// For light and for colours.
+    Sharpen(Sharpen, Sharpen)
+    /// The factors, the size of the picture, and whether there is grain.
+    Veil { map: Vec<f32>, w: u64, grain: bool }
+    Cube(Cube)
+}
+
+/// One filter with its settings worked out. It is only read, so all threads can share it.
+pub struct Tool { work: Work }
+
+/// Contrast, brightness, saturation and gamma.
+pub fn Tool.levels(l: Levels) -> Tool { Tool { work: .Levels(l.planes()) } }
+
+pub fn Tool.balance(b: Balance) -> Tool { Tool { work: .Balance(b.shifts()) } }
+
+pub fn Tool.curves(c: Curves) -> Tool fails { Bad } { Tool { work: .Curves(c.tables()?) } }
+
+pub fn Tool.sharpen(light: Sharpen, colours: Sharpen) -> Tool fails { Bad } {
+    light.check()?
+    colours.check()?
+    Tool { work: .Sharpen(light, colours) }
+}
+
+/// For pictures of `w` by `h` only.
+pub fn Tool.veil(v: Veil, w: u64, h: u64) -> Tool fails { Bad } {
+    if w == 0 || h == 0 || w > 16384 || h > 16384 { fail bad("a vignette for ${w}x$h pixels") }
+    if !(v.angle > -10.0 && v.angle < 10.0 && v.x > -1e6 && v.x < 1e6 && v.y > -1e6 && v.y < 1e6) { fail bad("a vignette far outside of the picture") }
+    Tool { work: .Veil { map: v.map(w, h)?, w, grain: v.grain } }
+}
+
+/// `file` is what a .cube file holds.
+pub fn Tool.cube(file: [u8], between: Between) -> Tool fails { Bad } { Tool { work: .Cube(Cube.read(file, between)?) } }
+
+pub fn Tool.wants(t: Tool) -> Wants {
+    match t.work { .Levels(_) | .Sharpen(_, _) => .Light, .Veil { .. } => .Any, _ => .Points }
+}
+
+/// Whether the result depends on the number of the picture.
+pub fn Tool.counts(t: Tool) -> bool { t.work is .Veil { grain, .. } && grain }
+
+/// A row of a picture as red, green and blue.
+struct Row { r: Vec<u8> = [], g: Vec<u8> = [], b: Vec<u8> = [] }
+
+/// Memory for one thread, used again for every picture.
+pub struct Desk { grinder: Grinder = Grinder {}, points: Row = Row {}, steps: Vec<u16> = [], halvers: Vec<Halver> = [] }
+
+pub fn Desk.new() -> Desk { Desk {} }
+
+/// Changes a picture of light and colours in its place. `number` counts the pictures that the filter has had before.
+pub fn Tool.paint(t: Tool, mut d: Desk, form: Form, w: u64, h: u64, number: u64, mut px: [u8]) fails { Bad } {
+    if form == .Rgb || form == .Paired || px.len() != form.bytes(w, h) || t.wants() == .Points { fail bad("a filter for another form of pictures") }
+    let halved = form == .Halved
+    let (cw, ch) = if halved { (w / 2, h / 2) } else { (w, h) }
+    let n = w * h
+    match t.work {
+        .Levels(l) => {
+            l[0].apply(mut px[0..n])
+            l[1].apply(mut px[n..n + cw * ch])
+            l[2].apply(mut px[n + cw * ch..n + 2 * cw * ch])
+        }
+        .Sharpen(light, colours) => {
+            light.apply(mut d.grinder, w, h, mut px[0..n])
+            colours.apply(mut d.grinder, cw, ch, mut px[n..n + cw * ch])
+            colours.apply(mut d.grinder, cw, ch, mut px[n + cw * ch..n + 2 * cw * ch])
+        }
+        .Veil { map, w: across, grain } => {
+            if map.len() != n || across != w { fail bad("a vignette for another size") }
+            let all = px.len()
+            for y in 0..h { veil_row(map.view_of()[y * w..(y + 1) * w], 1, 0.0, if grain { .Some(Grain.at(number * all + y * w, 1)) } else { .None }, mut px[y * w..(y + 1) * w]) }
+            let every: u64 = if halved { 2 } else { 1 }
+            for y in 0..2 * ch {
+                let at = n + y * cw
+                let row = y % ch * every * w
+                veil_row(map.view_of()[row..row + w], every, 127.0, if grain { .Some(Grain.at(number * all + at, 1)) } else { .None }, mut px[at..at + cw])
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Changes a row of red, green and blue.
+priv fn Tool.row(t: Tool, mut d: Desk, mut row: Row, w: u64, h: u64, y: u64, number: u64) fails { Bad } {
+    match t.work {
+        .Curves(c) => {
+            look_up(c[0], mut row.r)
+            look_up(c[1], mut row.g)
+            look_up(c[2], mut row.b)
+        }
+        .Balance(s) => {
+            if d.steps.len() < w { d.steps = Vec.filled(w, 0) }
+            balance_row(s, mut d.steps, mut row.r, mut row.g, mut row.b)
+        }
+        .Veil { map, w: across, grain } => {
+            if map.len() != w * h || across != w { fail bad("a vignette for another size") }
+            let f = map.view_of()[y * w..(y + 1) * w]
+            for k in 0..3u64 {
+                // Here the grain goes through red, green and blue of each pixel in turn.
+                let some: Option<Grain> = if grain { .Some(Grain.at(3 * (number * w * h + y * w) + k, 3)) } else { .None }
+                match k { 0 => veil_row(f, 1, 0.0, some, mut row.r), 1 => veil_row(f, 1, 0.0, some, mut row.g), _ => veil_row(f, 1, 0.0, some, mut row.b) }
+            }
+        }
+        .Cube(c) => c.apply(c.steps[0], c.steps[1], c.steps[2], mut row.r, mut row.g, mut row.b)
+        _ => fail bad("a filter for another form of pictures"),
+    }
+}
+
+/// From one form through red, green and blue to another form.
+@derive(Copy)
+pub struct Run { pub from: Form, pub to: Form, pub mix: Mix, pub w: u64, pub h: u64 }
+
+pub fn Run.check(r: Run) fails { Bad } {
+    // In lower pictures FFmpeg takes other weights for rows.
+    if r.to == .Paired { fail bad("colours of half the width only") }
+    if r.w % 2 != 0 || r.h % 2 != 0 || r.w < 2 || r.h < 12 || r.w > 16384 || r.h > 16384 { fail bad("colours of a picture of ${r.w}x${r.h}") }
+}
+
+/// Where the rows of a picture come from: a picture of its own, or the one that is written.
+@inline(always)
+priv fn Run.load(r: Run, px: [u8], y: u64, mut to: Row) {
+    let (w, n) = (r.w, r.w * r.h)
+    let row = px[y * w..(y + 1) * w]
+    match r.from {
+        .Halved => {
+            let (c, at) = (w / 2, n + y / 2 * (w / 2))
+            halved_to_rgb(r.mix, row, px[at..at + c], px[at + n / 4..at + n / 4 + c], mut to.r, mut to.g, mut to.b)
+        }
+        .Paired => {
+            let (c, at) = (w / 2, n + y * (w / 2))
+            halved_to_rgb(r.mix, row, px[at..at + c], px[at + n / 2..at + n / 2 + c], mut to.r, mut to.g, mut to.b)
+        }
+        .Full => full_to_rgb(r.mix, row, px[n + y * w..n + (y + 1) * w], px[2 * n + y * w..2 * n + (y + 1) * w], mut to.r, mut to.g, mut to.b)
+        .Rgb => {
+            let _ = std.slice.copy_bytes(mut to.r, row)
+            let _ = std.slice.copy_bytes(mut to.g, px[n + y * w..n + (y + 1) * w])
+            let _ = std.slice.copy_bytes(mut to.b, px[2 * n + y * w..2 * n + (y + 1) * w])
+        }
+    }
+}
+
+priv fn Run.store(r: Run, mut s: Halver, from_row: Row, y: u64, mut out: [u8]) {
+    let (w, n) = (r.w, r.w * r.h)
+    let (x, g, b) = (from_row.r.view_of(), from_row.g.view_of(), from_row.b.view_of())
+    match r.to {
+        .Halved => {
+            light_of(x, g, b, mut out[y * w..(y + 1) * w])
+            s.take(y, x, g, b)
+            let (from, to) = s.ready(y)
+            let c = w / 2
+            for j in from..to {
+                for k in 0..2u64 {
+                    let at = n + k * (n / 4) + j * c
+                    s.give(j, k, mut out[at..at + c])
+                }
+            }
+        }
+        .Full => {
+            light_of(x, g, b, mut out[y * w..(y + 1) * w])
+            blue_of(x, g, b, mut out[n + y * w..n + (y + 1) * w])
+            red_of(x, g, b, mut out[2 * n + y * w..2 * n + (y + 1) * w])
+        }
+        _ => {
+            let _ = std.slice.copy_bytes(mut out[y * w..(y + 1) * w], x)
+            let _ = std.slice.copy_bytes(mut out[n + y * w..n + (y + 1) * w], g)
+            let _ = std.slice.copy_bytes(mut out[2 * n + y * w..2 * n + (y + 1) * w], b)
+        }
+    }
+}
+
+/// Takes `px` through the tools. Between two forms of one size the picture stays where it is, because no row is written before it
+/// has been read; otherwise the result is made in `other` and the two change places.
+pub fn Run.paint(r: Run, tools: [Tool], mut d: Desk, number: u64, mut px: Vec<u8>, mut other: Vec<u8>) fails { Bad } {
+    r.check()?
+    if px.len() != r.from.bytes(r.w, r.h) { fail bad("a filter for another form of pictures") }
+    let points = std.mem.replace(mut d.points, Row {})
+    if points.r.len() != r.w { points = Row { r: Vec.zeroed_u8(r.w), g: Vec.zeroed_u8(r.w), b: Vec.zeroed_u8(r.w) } }
+    let halver = (d.halvers.pop() catch { _ => Halver.new(r.w, r.h) })
+    if halver.half != r.w / 2 || halver.h != r.h { halver = Halver.new(r.w, r.h) }
+    let size = r.to.bytes(r.w, r.h)
+    let apart = size != px.len()
+    if apart && other.len() != size { other = Vec.zeroed_u8(size) }
+    for y in 0..r.h {
+        r.load(px, y, mut points)
+        for t in tools { t.row(mut d, mut points, r.w, r.h, y, number)? }
+        if apart { r.store(mut halver, points, y, mut other.slice_mut(0, size)) } else { r.store(mut halver, points, y, mut px.slice_mut(0, size)) }
+    }
+    if apart { std.mem.swap(mut px, mut other) }
+    d.points = move points
+    d.halvers.push(move halver)
+}

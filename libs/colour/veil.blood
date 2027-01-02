@@ -1,0 +1,180 @@
+/// The darker corners of a lens, or their opposite.
+namespace colour
+
+/// Light falls with the fourth power of the cosine. `angle` belongs to half the diagonal of the picture; `x` and `y` are
+/// the middle in pixels.
+@derive(Copy)
+pub struct Veil {
+    pub angle: f64
+    pub x: f64
+    pub y: f64
+    /// Makes the corners lighter.
+    pub back: bool = false
+    /// Hides steps in flat areas by adding less than one before rounding down.
+    pub grain: bool = true
+}
+
+/// The factor for each pixel of a picture, in rows.
+fn Veil.map(v: Veil, w: u64, h: u64) -> Vec<f32> fails { Bad } {
+    let out: Vec<f32> = Vec.filled(w * h, 0.0)
+    let angle = std.f64.clamp(v.angle, 0.0, std.f64.PI / 2.0).to_f32().to_f64()
+    let (x0, y0) = (v.x.to_f32().to_f64(), v.y.to_f32().to_f64())
+    // Distances count in whole pixels, so the sums below the roots are exact.
+    let far = std.f64.sqrt((w * w + h * h).to_f64()) / 2.0
+    let across: Vec<f64> = [std.f64.trunc((i.to_f64() - x0).to_f32().to_f64()) for i in 0..w]
+    for j in 0..h {
+        let dy = std.f64.trunc((j.to_f64() - y0).to_f32().to_f64())
+        for i in 0..w {
+            // The black part begins behind the distance of a corner. Whether a pixel at just that distance belongs to it depends
+            // on the last place of a root in the C library, but for the corners themselves.
+            let (a, b) = (2.0 * std.f64.abs(across[i]), 2.0 * std.f64.abs(dy))
+            if a * a + b * b == (w * w + h * h).to_f64() && a != w.to_f64() { fail bad("a pixel of the vignette lies just on its edge") }
+            let d = std.f64.sqrt(across[i] * across[i] + dy * dy) / far
+            let c = if d > 1.0 { 0.0 } else { std.f64.cos(angle * d) }
+            let f = c * c * (c * c)
+            // FFmpeg's numbers leave their range there, and what comes out has no meaning.
+            if v.back && f < 1e-6 { fail bad("a corner that is black cannot be made lighter") }
+            out[j * w + i] = (if v.back { 1.0 / f } else { f }).to_f32()
+        }
+    }
+    out
+}
+
+// The grain is a linear congruential sequence. It starts at zero with the first sample of the first picture and runs on
+// through all planes and pictures. Its constants are those of Numerical Recipes (Press et al., "An even quicker
+// generator"); 3000 samples in a row leave no room for others (docs/colour.md).
+const BY: u32 = 1664525
+const PLUS: u32 = 1013904223
+
+/// The number at place `n` of the sequence.
+@overflow(wrap)
+fn grain_at(n: u64) -> u32 {
+    let (a, c): (u32, u32) = (BY, PLUS)
+    let (x, left) = (0u32, n)
+    while left > 0 {
+        if left & 1 == 1 { x = x * a + c }
+        c = a * c + c
+        a = a * a
+        left >>= 1
+    }
+    x
+}
+
+/// The grain of a row: eight numbers side by side, and the way from each to the one eight places on.
+@derive(Copy)
+struct Grain { now: simd<u32, 8>, by: simd<u32, 8>, plus: simd<u32, 8> }
+
+/// From place `first` of the sequence, every `step`-th number.
+@overflow(wrap)
+fn Grain.at(first: u64, step: u64) -> Grain {
+    let one: [u32; 8] = [0; 8]
+    let x = grain_at(first)
+    for i in 0..8 {
+        one[i] = x
+        for _ in 0..step { x = x * BY + PLUS }
+    }
+    let (a, c): (u32, u32) = (1, 0)
+    for _ in 0..8 * step {
+        c = c * BY + PLUS
+        a = a * BY
+    }
+    Grain { now: std.simd.u32x8.from_array(one), by: std.simd.u32x8.splat(a), plus: std.simd.u32x8.splat(c) }
+}
+
+/// Adds the grain, a fraction in units of 2^-32, to numbers from 0 to 255 and rounds down. What is behind the point of a
+/// 32-bit float becomes a whole number of those units without loss, so the grain carries over exactly when their sum does.
+@inline(always)
+@overflow(wrap)
+priv fn grained(v: simd<f32, 8>, grain: simd<u32, 8>) -> simd<i32, 8> {
+    let whole = v.to_i32()
+    let rest = v.sub(whole.to_f32()).to_array()
+    let low: [f32; 8] = [0.0; 8]
+    // From a half on, less one: then it fits into a signed number.
+    for i in 0..8 { low[i] = rest[i] - (if rest[i] >= 0.5 { 1.0 } else { 0.0 }) }
+    let units = std.simd.f32x8.from_array(low).mul(std.simd.f32x8.splat(4294967296.0)).to_i32().to_array()
+    let (more, n) = (grain.to_array(), whole.to_array())
+    let out: [i32; 8] = [0; 8]
+    for i in 0..8 {
+        let u = units[i].to_u32()
+        out[i] = if u + more[i] < u { n[i] + 1 } else { n[i] }
+    }
+    std.simd.i32x8.from_array(out)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn floats(v: simd<u8, 16>) -> (simd<f32, 8>, simd<f32, 8>) {
+    let x = v.to_array()
+    let (r, s): ([i32; 8], [i32; 8]) = ([0; 8], [0; 8])
+    for i in 0..8 {
+        r[i] = x[i].to_i32()
+        s[i] = x[i + 8].to_i32()
+    }
+    (std.simd.i32x8.from_array(r).to_f32(), std.simd.i32x8.from_array(s).to_f32())
+}
+
+/// Every second one of sixteen.
+@inline(always)
+priv fn halved_floats(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let (x, y) = (a.to_array(), b.to_array())
+    std.simd.f32x8.from_array([x[0], x[2], x[4], x[6], y[0], y[2], y[4], y[6]])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bytes_from(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<u8, 16> {
+    let (x, y) = (a.to_array(), b.to_array())
+    let out: [u8; 16] = [0; 16]
+    for i in 0..8 {
+        out[i] = std.num.min(x[i], 255).to_u8()
+        out[i + 8] = std.num.min(y[i], 255).to_u8()
+    }
+    std.simd.u8x16.from_array(out)
+}
+
+/// Sixteen samples under sixteen factors. Each step is rounded to 32 bits, as in FFmpeg.
+@inline(always)
+@overflow(wrap)
+priv fn shaded(px: simd<u8, 16>, f: (simd<f32, 8>, simd<f32, 8>), middle: simd<f32, 8>, grainy: bool, mut g: Grain) -> simd<u8, 16> {
+    let (most, none) = (std.simd.f32x8.splat(255.0), std.simd.f32x8.splat(0.0))
+    let (x, y) = floats(px)
+    let a = f.0.mul(x.sub(middle)).add(middle).max(none).min(most)
+    let b = f.1.mul(y.sub(middle)).add(middle).max(none).min(most)
+    if !grainy { return bytes_from(a.to_i32(), b.to_i32()) }
+    let next = g.now * g.by + g.plus
+    let out = bytes_from(grained(a, g.now), grained(b, next))
+    g.now = next * g.by + g.plus
+    out
+}
+
+/// A row of a picture under its factors, one or two of them for each sample. Light and points fall towards 0 and colours
+/// towards `middle`.
+@inline(never)
+@overflow(wrap)
+fn veil_row(f: [f32], every: u64, middle: f32, grain: Option<Grain>, mut px: [u8]) {
+    let n = px.len()
+    let (centre, grainy) = (std.simd.f32x8.splat(middle), grain is .Some(_))
+    let g = grain ?? Grain.at(0, 1)
+    let x: u64 = 0
+    if every == 1 {
+        while x + 16 <= n {
+            let by = (std.simd.f32x8.load_slice(f, x), std.simd.f32x8.load_slice(f, x + 8))
+            shaded(std.simd.u8x16.load(px, x), by, centre, grainy, mut g).store(mut px, x)
+            x += 16
+        }
+    } else {
+        while x + 16 <= n {
+            let by = (halved_floats(std.simd.f32x8.load_slice(f, 2 * x), std.simd.f32x8.load_slice(f, 2 * x + 8)), halved_floats(std.simd.f32x8.load_slice(f, 2 * x + 16), std.simd.f32x8.load_slice(f, 2 * x + 24)))
+            shaded(std.simd.u8x16.load(px, x), by, centre, grainy, mut g).store(mut px, x)
+            x += 16
+        }
+    }
+    if x == n { return }
+    let (from, by): ([u8; 16], [f32; 16]) = ([0; 16], [0.0; 16])
+    for i in 0..n - x {
+        from[i] = px[x + i]
+        by[i] = f[every * (x + i)]
+    }
+    let out = shaded(std.simd.u8x16.from_array(from), (std.simd.f32x8.load_slice(by, 0), std.simd.f32x8.load_slice(by, 8)), centre, grainy, mut g).to_array()
+    for i in 0..n - x { px[x + i] = out[i] }
+}

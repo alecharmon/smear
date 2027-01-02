@@ -1,0 +1,9 @@
+/// Colour filters on planar pictures of 8 bits: levels, colour balance, curves, 3D tables, sharpening and a vignette.
+Package {
+    name: "colour"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "frames", caps: [.Fs, .Stdio, .Env, .Scheduler, .Process] }
+        Dep { name: "scale", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+    ]
+}

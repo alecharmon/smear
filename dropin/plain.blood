@@ -20,14 +20,14 @@ pub fn flowed(place: Place) -> Option<u64> needs { std.sys.Fs } {
     if begun == done { .Some(done) } else { .None }
 }
 
-/// Writes pictures from the number `first` on, all alike. Gives the number of the error that stopped it, or zero.
-pub fn Door.put(o: Door, front: str, first: u64, count: u64, d: [u8]) -> i32 needs { dropin.system.Kernel } {
+/// Writes `count` pictures from the number `first` on, the first of `made` again and again when they are alike. Gives the number of the error that stopped it, or zero.
+pub fn Door.put(o: Door, front: str, first: u64, count: u64, made: Vec<std.bytes.Bytes>, alike: bool) -> i32 needs { dropin.system.Kernel } {
     if first == 0 && front != "" {
         let code = o.write(std.bytes.of_str(front).view_of())
         if code != 0 { return code }
     }
-    for _ in 0..count {
-        let code = o.write(d)
+    for i in 0..count {
+        let code = o.write(made[if alike { 0 } else { i }].view_of())
         if code != 0 { return code }
     }
     0
@@ -73,7 +73,7 @@ pub fn plain_job(mut c: Command, w: Wish, format: str, place: str, mut what: str
     let video = picture_map(c.outputs[0].take_all("map"), !framed && kind == .Movie)?
     let most: Option<u64> = if c.outputs[0].take_for("frames", "v") is .Some(n) { .Some(whole_of(n, "the number of pictures")?) } else { .None }
     if most == .Some(0) { fail hand("no picture is wanted") }
-    let f = if c.outputs[0].take_for("filter", "v") is .Some(v) { Filters.read(v)? } else { Filters {} }
+    let f = if c.outputs[0].take_for("filter", "v") is .Some(v) { if tone_filters(v)? is .Some(x) { x } else { Filters.read(v)? } } else { Filters {} }
     let asked = c.outputs[0].take("pix_fmt", "")
     let part = Span.take(mut c.inputs[0], mut c.outputs[0])?
     if part.seek is .Some(_) && part.skip is .Some(_) { fail hand("-ss is given for the input and for the output") }
@@ -84,8 +84,13 @@ pub fn plain_job(mut c: Command, w: Wish, format: str, place: str, mut what: str
     if f.rate is .None && film.step is .None { fail hand("the pictures of the film come at uneven times") }
     let s = film.sheet
     let own = if s.depth > 8 { if s.tall { "yuv422p10le" } else { "yuv420p10le" } } else if film.looks.samples.starts_with("yuvj") { if s.tall { "yuvj422p" } else { "yuvj420p" } } else if s.tall { "yuv422p" } else { "yuv420p" }
+    let told = asked is .Some(_)
     let form = asked ?? own
-    let (x, y) = f.size_for(s.w, s.h)?
+    if !f.tones.is_empty() {
+        if form != "yuv420p" && form != "rgb24" { fail hand("colour filters and samples of the kind $form") }
+        film.tone(f.tones, if form == "rgb24" { .Rgb } else { .Halved }, told, part)?
+    }
+    let (x, y) = if film.chain is .Some(t) { (t.w, t.h) } else { f.size_for(s.w, s.h)? }
     let to = Finish { paper: .Plain, w: x, h: y, filter: f.filter, framed }
     if form != own {
         let .Some(k) = Pixels.named(form) else { fail hand("-pix_fmt $form out of $own") }

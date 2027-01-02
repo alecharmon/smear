@@ -5,6 +5,7 @@ fn picture_filters(mut part: Part) -> (Filters, Option<Node>, Option<Tile>) fail
     let .Some(s) = part.take_for("filter", "v") else { return (Filters {}, .None, .None) }
     if part.take_all("filter").len() != 1 { fail hand("more than one filter option for pictures") }
     if s.contains(",tile=") { let (f, t) = sheet_filters(s)?; return (f, .None, t) }
+    if tone_filters(s)? is .Some(f) { return (f, .None, .None) }
     let (name, _) = split_at(s, "=")
     if name != "crop" && name != "pad" && name != "hflip" && name != "transpose" { return (Filters.read(s)?, .None, .None) }
     if s.contains("'") || s.contains("==") || s.contains(":=") { fail hand("the picture filters '$s'") }

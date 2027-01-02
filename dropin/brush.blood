@@ -1,11 +1,17 @@
-/// The filters that a film goes through before it is encoded: scale, crop, pad, transpose, hflip, vflip, setsar, setdar, format, fps, and overlay with one picture.
+/// The filters that a film goes through before it is encoded: scale, crop, pad, transpose, hflip, vflip, setsar, setdar, format, fps, overlay with one picture, and the
+/// colour filters of tones.blood.
 ///
 /// What they do was found by giving ffmpeg 6.1 samples made by chance and looking at what comes out (docs/dropin.md, "Films that are encoded"). All work on 4:2:0 with 8 bits in three planes. The samples are
 /// those of ffmpeg to the last bit, but for scale, whose weights are a little different, and the colours of an overlay, which can be a step apart.
 namespace dropin
 
 /// A filter as it was written: its name and its values, with the names of those that have one.
-pub struct Node { pub name: str, pub given: Vec<(str, str)> }
+pub struct Node {
+    pub name: str
+    pub given: Vec<(str, str)>
+    /// The values had backslashes, and are as ffmpeg has them after both of its readings.
+    plain: bool = false
+}
 
 /// Cuts a text at a mark, but not inside of quotes or brackets.
 priv fn cut_up(s: str, mark: u8) -> Vec<str> fails { Hand } {
@@ -36,6 +42,7 @@ priv fn cut_up(s: str, mark: u8) -> Vec<str> fails { Hand } {
 pub fn read_nodes(s: str) -> Vec<Node> fails { Hand } {
     let b: [u8] = s
     for x in b { if x == '[' || x == ']' || x == ';' || x == '@' || x == '\n' { fail hand("the filters '$s' are more than a chain") } }
+    if s.contains("\\") { return read_escaped(s)? }
     let out: Vec<Node> = []
     for one in cut_up(s, ',')? {
         let (name, rest) = split_at(one, "=")
@@ -203,7 +210,7 @@ priv fn shape_of(s: str) -> (u64, u64) fails { Hand } {
 // --- What is done ---
 
 @derive(Copy, Eq)
-pub enum Deed { Size, Cut, Frame, Turn, Stamp }
+pub enum Deed { Size, Cut, Frame, Turn, Stamp, Tone }
 
 /// One thing that is done with every picture, and what comes out of it.
 @derive(Copy)
@@ -221,6 +228,12 @@ pub struct Step {
     pub swap: bool = false
     pub across: bool = false
     pub down: bool = false
+    /// The samples that go in and that come out.
+    from: colour.Form = .Halved
+    to: colour.Form = .Halved
+    /// Colour filters: which ones of the chain, and for a way through red, green and blue how the colours count.
+    tools: [u64; 2] = [0; 2]
+    mix: Option<colour.Mix> = .None
 }
 
 /// A picture that is laid on others: planes with halved colours, and how much it covers.
@@ -240,6 +253,7 @@ pub struct Chain {
     pub caption: Option<Writing> = .None
     /// Whether a scaler was at work: then the output always tells its range.
     pub scaled: bool = false
+    tones: Tones = Tones {}
 }
 
 pub fn Chain.new(w: u64, h: u64, pixel: [u64; 2]) -> Chain { Chain { w, h, pixel } }
@@ -261,14 +275,21 @@ priv fn follow_near(side: f64, a: f64, b: f64, by: f64) -> f64 { std.f64.floor(s
 
 /// Adds a chain as it was written. `stamp` is the picture for overlay.
 pub fn Chain.add(mut c: Chain, nodes: Vec<Node>) fails { Hand } {
-    for n in nodes {
+    c.begin_tones(nodes)?
+    for i in 0..nodes.len() {
+        let (n, rest) = (nodes[i].clone(), nodes[i + 1..])
+        if tone_named(n.name) is .Some(wants) {
+            c.tone(n, wants, rest)?
+            continue
+        }
         match n.name {
             "fps" => {
                 let v = n.values("fps")?
+                if c.tones.counts { fail hand("the filter fps behind one that counts pictures") }
                 if c.rate is .Some(_) { fail hand("the filter fps is given twice") }
                 c.rate = .Some(fraction_of(v[0].clone() ?? "25")?)
             }
-            "scale" => c.scale(n)?
+            "scale" => c.scale(n, rest)?
             "crop" => c.crop(n)?
             "pad" => c.pad(n)?
             "transpose" => {
@@ -294,6 +315,7 @@ pub fn Chain.add(mut c: Chain, nodes: Vec<Node>) fails { Hand } {
             "format" => {
                 let v = n.values("pix_fmts")?
                 if v[0] is .Some(f) { if f != "yuv420p" { fail hand("the filter format=$f") } } else { fail hand("the filter format without a kind") }
+                c.settle()?
             }
             "null" => if !n.given.is_empty() { fail hand("null with a value") }
             _ => fail hand("the filter '${n.name}' is not one of ours"),
@@ -310,17 +332,17 @@ priv fn Node.one_shape(n: Node) -> str fails { Hand } {
 }
 
 /// Adds the size that -s gives.
-pub fn Chain.resize(mut c: Chain, x: u64, y: u64, filter: scale.Filter) fails { Hand } {
+pub fn Chain.resize(mut c: Chain, x: u64, y: u64, filter: scale.Filter, rest: [Node] = []) fails { Hand } {
     if x < 16 || y < 16 || x > 16383 || y > 16383 { fail hand("pictures of ${x}x$y") }
     let was = c.pixel
-    if x != c.w || y != c.h { c.steps.push(Step { deed: .Size, w: x, h: y, filter }) }
     c.pixel = new_pixel(was, c.w, c.h, x, y)
     c.scaled = c.scaled || x != c.w || y != c.h
+    if !c.size_tones(x, y, filter, rest)? && (x != c.w || y != c.h) { c.steps.push(Step { deed: .Size, w: x, h: y, filter }) }
     c.w = x
     c.h = y
 }
 
-priv fn Chain.scale(mut c: Chain, n: Node) fails { Hand } {
+priv fn Chain.scale(mut c: Chain, n: Node, rest: [Node]) fails { Hand } {
     let v = n.values("w|width h|height flags force_original_aspect_ratio force_divisible_by")?
     let (w, h) = (v[0].clone() ?? "iw", v[1].clone() ?? "ih")
     if v[1] is .None {
@@ -351,7 +373,7 @@ priv fn Chain.scale(mut c: Chain, n: Node) fails { Hand } {
             }
         }
     } else if by != 1 { fail hand("force_divisible_by without a shape that is kept") }
-    c.resize(x, y, filter)?
+    c.resize(x, y, filter, rest)?
 }
 
 /// Where a part begins that is cut out; in the middle when nothing is said.
@@ -381,8 +403,10 @@ priv fn Chain.crop(mut c: Chain, n: Node) fails { Hand } {
     names.push(("out_w", a.to_f64()))
     names.push(("oh", b.to_f64()))
     names.push(("out_h", b.to_f64()))
-    let (x, y) = (part_at(v[2], names, iw, a.to_f64())?.to_i64() / 2 * 2, part_at(v[3], names, ih, b.to_f64())?.to_i64() / 2 * 2)
-    if a != c.w || b != c.h { c.steps.push(Step { deed: .Cut, w: a, h: b, x, y }) }
+    let (left, top) = (part_at(v[2], names, iw, a.to_f64())?, part_at(v[3], names, ih, b.to_f64())?)
+    c.check_even([w, h, left, top])?
+    let (x, y) = (left.to_i64() / 2 * 2, top.to_i64() / 2 * 2)
+    if a != c.w || b != c.h { c.steps.push(Step { deed: .Cut, w: a, h: b, x, y, from: c.tones.form }) }
     c.w = a
     c.h = b
 }
@@ -405,9 +429,12 @@ priv fn Chain.pad(mut c: Chain, n: Node) fails { Hand } {
     names.push(("out_w", a.to_f64()))
     names.push(("oh", b.to_f64()))
     names.push(("out_h", b.to_f64()))
-    let (x, y) = (frame_at(v[2], names, a.to_f64(), iw)?.to_i64() / 2 * 2, frame_at(v[3], names, b.to_f64(), ih)?.to_i64() / 2 * 2)
+    let (left, top) = (frame_at(v[2], names, a.to_f64(), iw)?, frame_at(v[3], names, b.to_f64(), ih)?)
+    c.check_even([w, h, left, top])?
+    let (x, y) = (left.to_i64() / 2 * 2, top.to_i64() / 2 * 2)
     let light: u8 = match (v[4].clone() ?? "black").lower() { "black" | "0x000000" | "#000000" => if c.full { 0 } else { 16 }, "white" | "0xffffff" | "#ffffff" => if c.full { 255 } else { 235 }, x => fail hand("a frame in the colour $x") }
-    if a != c.w || b != c.h { c.steps.push(Step { deed: .Frame, w: a, h: b, x, y, fill: [light, 128, 128] }) }
+    let fill: [u8; 3] = if c.tones.form == .Rgb { if light < 128 { [0; 3] } else { [255; 3] } } else { [light, 128, 128] }
+    if a != c.w || b != c.h { c.steps.push(Step { deed: .Frame, w: a, h: b, x, y, fill, from: c.tones.form }) }
     c.w = a
     c.h = b
 }
@@ -416,7 +443,7 @@ priv fn Chain.pad(mut c: Chain, n: Node) fails { Hand } {
 pub fn Chain.turn(mut c: Chain, swap: bool, across: bool, down: bool) {
     if !swap && !across && !down { return }
     let (w, h) = if swap { (c.h, c.w) } else { (c.w, c.h) }
-    c.steps.push(Step { deed: .Turn, w, h, swap, across, down })
+    c.steps.push(Step { deed: .Turn, w, h, swap, across, down, from: c.tones.form })
     if swap { c.pixel = [c.pixel[1], c.pixel[0]] }
     c.w = w
     c.h = h
@@ -502,7 +529,7 @@ pub fn Stamp.of(w: u64, h: u64, px: [u8], each: u64, space: titles.Space) -> Sta
 // --- One thread's work ---
 
 /// Does all steps with pictures; one for each thread.
-pub struct Easel { scalers: Vec<scale.Scaler> = [], desks: Vec<scale.Desk> = [], other: Vec<u8> = [] }
+pub struct Easel { scalers: Vec<scale.Scaler> = [], desks: Vec<scale.Desk> = [], other: Vec<u8> = [], palette: Palette = Palette {} }
 
 /// `w` and `h` are the size of the pictures that come.
 pub fn Easel.new(c: Chain, w: u64, h: u64) -> Easel fails { Hand } {
@@ -511,17 +538,22 @@ pub fn Easel.new(c: Chain, w: u64, h: u64) -> Easel fails { Hand } {
     for s in c.steps {
         if s.w % 2 != 0 || s.h % 2 != 0 || now.0 % 2 != 0 || now.1 % 2 != 0 { fail hand("pictures of ${s.w}x${s.h}") }
         if s.deed == .Size {
-            let z = scale.Scaler.new(.Yuv420p, now, (s.w, s.h), s.filter, .Centre) catch { scale.Bad { why } => fail hand(why) }
-            e.desks.push(z.desk())
-            e.scalers.push(move z)
+            try {
+                if s.to == .Halved { e.scalers.push(scale.Scaler.new(.Yuv420p, now, (s.w, s.h), s.filter, .Centre)?) } else {
+                    // Light and colours by themselves, and colours in every row.
+                    e.scalers.push(scale.Scaler.new(.Gray, now, (s.w, s.h), s.filter, .Left)?)
+                    e.scalers.push(scale.Scaler.new(.Gray, (now.0 / 2, now.1 / 2), (s.w / 2, s.h), s.filter, .Centre)?)
+                }
+            } catch { scale.Bad { why } => fail hand(why) }
+            for i in e.desks.len()..e.scalers.len() { e.desks.push(e.scalers[i].desk()) }
         }
         now = (s.w, s.h)
     }
     e
 }
 
-/// Takes a picture through all steps. It is changed in its place.
-pub fn Easel.paint(mut e: Easel, c: Chain, w: u64, h: u64, mut px: Vec<u8>) fails { Hand } {
+/// Takes a picture through all steps. It is changed in its place. `number` counts the pictures before it.
+pub fn Easel.paint(mut e: Easel, c: Chain, w: u64, h: u64, mut px: Vec<u8>, number: u64 = 0) fails { Hand } {
     let (iw, ih) = (w, h)
     let (scaler, stamp): (u64, u64) = (0, 0)
     for s in c.steps {
@@ -530,15 +562,26 @@ pub fn Easel.paint(mut e: Easel, c: Chain, w: u64, h: u64, mut px: Vec<u8>) fail
             stamp += 1
             continue
         }
-        let size = s.w * s.h * 3 / 2
+        if s.deed == .Tone {
+            e.palette.tone(c, s, number, mut px, mut e.other)?
+            continue
+        }
+        let size = if s.deed == .Size { s.to.bytes(s.w, s.h) } else { s.from.bytes(s.w, s.h) }
         if e.other.len() != size { e.other = Vec.zeroed_u8(size) }
-        if s.deed == .Size {
+        if s.deed == .Size && s.to == .Paired {
+            let (n, m) = (iw * ih, s.w * s.h)
+            try {
+                e.scalers[scaler].picture(px[0..n], mut e.other[0..m], mut e.desks[scaler])?
+                for k in 0..2u64 { e.scalers[scaler + 1].picture(px[n + k * n / 4..n + (k + 1) * n / 4], mut e.other[m + k * m / 2..m + (k + 1) * m / 2], mut e.desks[scaler + 1])? }
+            } catch { scale.Bad { why } => fail hand(why) }
+            scaler += 2
+        } else if s.deed == .Size {
             e.scalers[scaler].picture(px, mut e.other, mut e.desks[scaler]) catch { scale.Bad { why } => fail hand(why) }
             scaler += 1
         } else {
             // Three planes, each with its place in both pictures.
             for k in 0..3u64 {
-                let by: u64 = if k == 0 { 1 } else { 2 }
+                let by: u64 = if k == 0 || s.from != .Halved { 1 } else { 2 }
                 let (aw, ah, bw, bh) = (iw / by, ih / by, s.w / by, s.h / by)
                 let (a, b) = (if k == 0 { 0 } else { iw * ih + (k - 1) * aw * ah }, if k == 0 { 0 } else { s.w * s.h + (k - 1) * bw * bh })
                 let from = px[a..a + aw * ah]

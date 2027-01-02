@@ -17,6 +17,7 @@ Package {
         Dep { name: "hevcenc", caps: [.Fs, .Stdio, .Env, .Scheduler, .Process] }
         Dep { name: "vp9enc", caps: [.Fs, .Stdio, .Env, .Scheduler] }
         Dep { name: "av1enc", caps: [.Fs, .Stdio, .Env, .Scheduler, .Process] }
+        Dep { name: "colour", caps: [.Fs, .Stdio, .Env, .Scheduler, .Process] }
         Dep { name: "scale", caps: [.Fs, .Stdio, .Env, .Scheduler] }
         Dep { name: "jpeg", caps: [.Fs, .Stdio, .Env, .Scheduler] }
         Dep { name: "webp", caps: [.Fs, .Stdio, .Env, .Scheduler] }

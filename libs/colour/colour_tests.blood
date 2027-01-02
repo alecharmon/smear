@@ -1,0 +1,105 @@
+namespace colour
+
+// The sums are those of what FFmpeg 6.1 on x86-64 makes of the same pictures: bench/check.py --sums.
+
+priv const W: u64 = 48
+priv const H: u64 = 36
+
+/// Two small pictures without chance, in planes.
+priv fn pictures(f: Form) -> Vec<u8> {
+    let n = 2 * f.bytes(W, H)
+    [((i * i * 7 + i / 48 * 13 + i * 31) >> 3).to_u8() for i in 0..n]
+}
+
+/// The sum of both pictures after the tools. Those for light and for points do not share a list here.
+priv fn sum_of(from: Form, to: Form, tools: [Tool]) -> u32 fails { Bad } {
+    let .Some(mix) = Mix.named("bt709", false) else { fail bad("no matrix") }
+    let all = pictures(from)
+    let (out, desk, other): (Vec<u8>, Desk, Vec<u8>) = ([], Desk.new(), [])
+    let size = from.bytes(W, H)
+    for i in 0..2u64 {
+        let px = all.view_of()[i * size..(i + 1) * size].to_vec()
+        if from == to && from != .Rgb { for t in tools { t.paint(mut desk, from, W, H, i, mut px)? } } else { Run { from, to, mix, w: W, h: H }.paint(tools, mut desk, i, mut px, mut other)? }
+        out.push_bytes(px)
+    }
+    std.hash.crc32(out)
+}
+
+priv fn refused(r: Result<Tool, Bad>, what: str) -> bool { if r is .Err(e) { e.why.contains(what) } else { false } }
+
+test "one form of samples becomes another as in FFmpeg" {
+    assert sum_of(.Halved, .Rgb, [])? == 0xBFD192D3
+    assert sum_of(.Full, .Rgb, [])? == 0x82637FBC
+    assert sum_of(.Rgb, .Full, [])? == 0xB9717637
+    assert sum_of(.Rgb, .Halved, [])? == 0xF79490DB
+}
+
+test "light and colours become what FFmpeg makes of them" {
+    assert sum_of(.Halved, .Halved, [Tool.levels(Levels { contrast: 1.1, brightness: 0.05, saturation: 1.3 })])? == 0x0B95D72B
+    assert sum_of(.Halved, .Halved, [Tool.levels(Levels { gamma: 1.4, gamma_r: 0.8 })])? == 0xE4ECA464
+    let still = Sharpen { across: 5, down: 5, amount: 0.0 }
+    assert sum_of(.Halved, .Halved, [Tool.sharpen(Sharpen { across: 5, down: 5, amount: 0.5 }, still)?])? == 0xF7AA668B
+    assert sum_of(.Halved, .Halved, [Tool.sharpen(Sharpen { across: 7, down: 3, amount: -0.8 }, Sharpen { across: 5, down: 5, amount: 1.2 })?])? == 0x440327B5
+    assert sum_of(.Halved, .Halved, [Tool.sharpen(Sharpen { across: 13, down: 9, amount: 1.5 }, still)?])? == 0xC47F0421
+}
+
+test "the corners fall off as in FFmpeg, with the grain of each picture" {
+    let usual = Tool.veil(Veil { angle: std.f64.PI / 5.0, x: 24.0, y: 18.0 }, W, H)?
+    assert usual.counts()
+    assert sum_of(.Halved, .Halved, [usual])? == 0x134C4CAE
+    let same = Tool.veil(Veil { angle: std.f64.PI / 5.0, x: 24.0, y: 18.0 }, W, H)?
+    assert sum_of(.Rgb, .Rgb, [same])? == 0xBF5406E2
+    let plain = Tool.veil(Veil { angle: 0.9, x: 24.0, y: 18.0, grain: false }, W, H)?
+    assert !plain.counts()
+    assert sum_of(.Full, .Full, [plain])? == 0xF435E9CE
+}
+
+test "red, green and blue become what FFmpeg makes of them" {
+    assert sum_of(.Rgb, .Rgb, [Tool.balance(Balance { shadows: [0.05, 0.0, -0.05], middle: [0.0; 3], highlights: [0.0; 3] })])? == 0x2CCECEDA
+    assert sum_of(.Rgb, .Rgb, [Tool.balance(Balance { shadows: [0.0, 0.0, 0.4], middle: [0.3, 0.0, 0.0], highlights: [0.0, -0.2, 0.0] })])? == 0x6A98E551
+    let red: Vec<Point> = [Point { x: 0.0, y: 0.1 }, Point { x: 0.4, y: 0.5 }, Point { x: 1.0, y: 0.9 }]
+    let master: Vec<Point> = [Point { x: 0.0, y: 0.0 }, Point { x: 0.5, y: 0.6 }, Point { x: 1.0, y: 1.0 }]
+    assert sum_of(.Rgb, .Rgb, [Tool.curves(Curves { red, master })?])? == 0x51470697
+    assert sum_of(.Rgb, .Rgb, [Tool.curves(Curves { master: [Point { x: 0.3, y: 0.2 }] })?])? == 0xC5CC54AA
+}
+
+priv const SMALL: str = "TITLE \"two steps\"\nLUT_3D_SIZE 2\n0.05 0 0.1\n0.9 0.1 0\n0 1 0.2\n1 0.8 0\n0.1 0 0.7\n0.8 0 1\n0 0.9 1\n1 1 0.95\n"
+
+test "a table in a .cube file" {
+    assert sum_of(.Rgb, .Rgb, [Tool.cube(std.bytes.of_str(SMALL).view_of(), .Tetrahedral)?])? == 0x97F3E53A
+    assert sum_of(.Rgb, .Rgb, [Tool.cube(std.bytes.of_str(SMALL).view_of(), .Trilinear)?])? == 0x34B3689D
+    assert sum_of(.Rgb, .Rgb, [Tool.cube(std.bytes.of_str(SMALL).view_of(), .Nearest)?])? == 0x19362F8D
+    // Lines that change nothing, and the ends of lines of other systems.
+    let more = SMALL.replace("TITLE", "# made here\n\nTITLE").replace("SIZE 2\n", "SIZE 2\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n\n").replace("\n", "\r\n")
+    assert sum_of(.Rgb, .Rgb, [Tool.cube(std.bytes.of_str(more).view_of(), .Tetrahedral)?])? == 0x97F3E53A
+}
+
+test "tables that are broken or unusual are refused" {
+    let cases: Vec<(str, str)> = [
+        ("", "no LUT_3D_SIZE"), ("LUT_1D_SIZE 2\n0 0 0\n1 1 1\n", "unknown line"), (SMALL.replace("SIZE 2", "SIZE 1"), "points on a side"), (SMALL.replace("SIZE 2", "SIZE 2.5"), "points on a side"),
+        (SMALL.replace("SIZE 2", "SIZE 100000"), "points on a side"), (SMALL.replace("SIZE 2", "SIZE 256"), "ends early"), (SMALL.replace("SIZE 2", "SIZE 3"), "ends early"), (SMALL.replace("1 1 0.95\n", ""), "ends early"),
+        (SMALL.replace("0.8 0 1", "0.8 0"), "three numbers"), (SMALL.replace("0.8 0 1", "0.8 0 nan"), "else than a number"), (SMALL.replace("0.8 0 1", "0.8 0 1e9"), "the number"), (SMALL.replace("0.8 0 1", "0.8 0 --1"), "else than a number"),
+        (SMALL.replace("SIZE 2\n", "SIZE 2\nDOMAIN_MAX 2 2 2\n"), "another range"), (SMALL.replace("SIZE 2\n", "SIZE 2\nLUT_3D_INPUT_RANGE 0 1\n"), "else than a number"),
+    ]
+    for (text, why) in cases { assert refused(try Tool.cube(std.bytes.of_str(text).view_of(), .Tetrahedral), why) }
+}
+
+test "settings that FFmpeg's output does not pin down are refused" {
+    assert refused(try Tool.veil(Veil { angle: 1.5707963267948966, x: 24.0, y: 18.0, back: true }, W, H), "cannot be made lighter")
+    // 30 by 40 pixels from the middle is just half of the diagonal of 80 by 60.
+    assert refused(try Tool.veil(Veil { angle: 0.6, x: 0.0, y: 0.0 }, 80, 60), "just on its edge")
+    let even = Sharpen { across: 4, down: 5, amount: 1.0 }
+    assert (try Tool.sharpen(even, even)) is .Err(_)
+    assert refused(try Tool.curves(Curves { red: [Point { x: 0.5, y: 0.5 }, Point { x: 0.5, y: 0.6 }] }), "at one place")
+    assert refused(try Tool.curves(Curves { red: [Point { x: 0.5, y: 1.5 }] }), "outside of 0 to 1")
+}
+
+test "pictures of another form or size are refused" {
+    let (desk, px, other): (Desk, Vec<u8>, Vec<u8>) = (Desk.new(), Vec.zeroed_u8(100), [])
+    let .Some(mix) = Mix.named("bt709", false) else { return }
+    assert (try Run { from: .Halved, to: .Halved, mix, w: W, h: H }.paint([], mut desk, 0, mut px, mut other)) is .Err(_)
+    assert (try Run { from: .Halved, to: .Halved, mix, w: 15, h: 20 }.check()) is .Err(_)
+    assert (try Run { from: .Halved, to: .Halved, mix, w: 16, h: 10 }.check()) is .Err(_)
+    assert (try Tool.levels(Levels {}).paint(mut desk, .Rgb, W, H, 0, mut px)) is .Err(_)
+    assert Mix.named("ycgco", false) is .None
+}

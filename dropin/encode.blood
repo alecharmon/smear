@@ -215,7 +215,8 @@ pub fn encode_job(mut c: Command, s: Setting, format: str, place: str, mut what:
     let kind = container_of(path)?
     if kind != .Movie && kind != .Matroska { fail hand("the input is neither MP4 nor Matroska") }
     let r = read_recipe(mut c.outputs[0], format)?
-    if c.outputs[0].take("pix_fmt", "") is .Some(f) { if f != "yuv420p" { fail hand("-pix_fmt $f") } }
+    let asked = c.outputs[0].take("pix_fmt", "")
+    if asked is .Some(f) { if f != "yuv420p" { fail hand("-pix_fmt $f") } }
     if c.outputs[0].take("movflags", "") is .Some(f) {
         if f != "faststart" && f != "+faststart" { fail hand("-movflags $f") }
         pulse.closing = "[$format @ 0x0] Starting second pass: moving the moov atom to the beginning of the file\n"
@@ -247,7 +248,10 @@ pub fn encode_job(mut c: Command, s: Setting, format: str, place: str, mut what:
         let writing = Writing.parse(nodes[0])?
         writing.space = film.sheet.paint_space()?
         chain.caption = .Some(move writing)
-    } else { chain.add(nodes)? }
+    } else {
+        chain.open_tones(nodes, film.sheet, .Halved, asked is .Some(_), part, film.rotation)?
+        chain.add(nodes)?
+    }
     let logo: Option<Page> = .None
     if overlay is .Some(node) {
         let (still, pixels) = read_picture(c.inputs[1].name)?
@@ -260,6 +264,7 @@ pub fn encode_job(mut c: Command, s: Setting, format: str, place: str, mut what:
         let (a, b) = split_at(z, "x")
         chain.resize(whole_of(a, "the width")?, whole_of(b, "the height")?, .Bicubic)?
     }
+    chain.end_tones(part)?
     if chain.w % 2 != 0 || chain.h % 2 != 0 || chain.w < 16 || chain.h < 16 || chain.w > 8192 || chain.h > 8192 { fail hand("a film of ${chain.w}x${chain.h}") }
     if chain.rate is .None && film.step is .None { fail hand("the pictures of the film come at uneven times") }
     let (d, u) = film.step ?? (1, 25)
@@ -275,6 +280,7 @@ pub fn encode_job(mut c: Command, s: Setting, format: str, place: str, mut what:
     // A command that names no encoder, or this one, needs an ffmpeg that has it: another ffmpeg has another usual one, or stops.
     if w != .Ours && other is .Some(o) { if !has_encoder(o, r.known.name) { fail hand("the installed ffmpeg has no ${r.known.name}") } }
     what = "film to ${r.known.ink.name()}"
+    if chain.tones.turned { film.looks.matrix = 2 }
     let seen = film.looks
     let plan = Plan {
         level_kbps: h264_level_rate(film.frame_bytes, film.sheet.w * film.sheet.h, chain.w * chain.h, rate),

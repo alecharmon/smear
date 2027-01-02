@@ -121,6 +121,109 @@ fn mux_timing(d: [u8]) -> MuxTime {
     .Truncate
 }
 
+/// What is known of the ffmpeg that would get a job.
+@derive(Copy, Eq, Show)
+enum Release {
+    /// There is none.
+    Missing
+    /// The first number of its version.
+    Number(u64)
+    /// There is one, but it does not say: a script, a small program that starts another one, a build without a number.
+    Untold
+}
+
+/// Reads the version out of the program without running it. Programs with all libraries inside have up to 200 MB, and only the part with the texts is looked at then, so this
+/// takes a few thousandths of a second. It is for the few jobs whose result depends on it.
+fn installed_release() -> Release needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = find_other(Setting.read()) else { return .Missing }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { _ => return .Untold }
+    let d = map.view_of()
+    let (from, to) = texts_of(d, LARGEST)
+    let n = release_in(d[from..to])
+    std.ReadMap.close(move map) ?? ()
+    if n is .Some(x) { .Number(x) } else { .Untold }
+}
+
+/// Where the constant texts of a program lie: the section `.rodata` of ELF (System V ABI, "Sections") or `.rdata` of PE ("PE Format", section table). All of a file with up to `small` bytes, and nothing of a large one of
+/// another kind. Every number in the headers is checked, because the file can be anything.
+fn texts_of(d: [u8], small: u64) -> (u64, u64) {
+    let n = d.len()
+    if n <= small { return (0, n) }
+    if std.bytes.starts_with(d, b"\x7FELF\x02\x01") {
+        let (table, each, count, names) = (std.bytes.load_u64_le(d, 0x28), std.bytes.load_u16_le(d, 0x3A).to_u64(), std.bytes.load_u16_le(d, 0x3C).to_u64(), std.bytes.load_u16_le(d, 0x3E).to_u64())
+        if each < 64 || names >= count || table > n || count * each > n - table { return (0, 0) }
+        let base = std.bytes.load_u64_le(d, table + names * each + 0x18)
+        for i in 0..count {
+            let at = table + i * each
+            let name = base.saturating_add(std.bytes.load_u32_le(d, at).to_u64())
+            if name > n - 8 || !std.bytes.starts_with(d[name..], b".rodata\x00") { continue }
+            return part_in(std.bytes.load_u64_le(d, at + 0x18), std.bytes.load_u64_le(d, at + 0x20), n)
+        }
+        return (0, 0)
+    }
+    if std.bytes.starts_with(d, b"MZ") {
+        let head = std.bytes.load_u32_le(d, 0x3C).to_u64()
+        if head > n - 24 || !std.bytes.starts_with(d[head..], b"PE\x00\x00") { return (0, 0) }
+        let count = std.bytes.load_u16_le(d, head + 6).to_u64()
+        let table = head + 24 + std.bytes.load_u16_le(d, head + 20).to_u64()
+        if table > n || count * 40 > n - table { return (0, 0) }
+        for i in 0..count {
+            let at = table + i * 40
+            if std.bytes.starts_with(d[at..], b".rdata\x00\x00") { return part_in(std.bytes.load_u32_le(d, at + 20).to_u64(), std.bytes.load_u32_le(d, at + 16).to_u64(), n) }
+        }
+    }
+    (0, 0)
+}
+
+priv fn part_in(from: u64, size: u64, all: u64) -> (u64, u64) { if from >= all { (0, 0) } else { (from, from + std.num.min(size, all - from)) } }
+
+/// The first number of ffmpeg's version: in the text that each of its libraries carries, as in `FFmpeg version 7.0.2`, or in the name of the scaler's library that it asks for. Release 6 has number 7 of that, and both went up
+/// by one together since.
+fn release_in(d: [u8]) -> Option<u64> {
+    let (f, s, w) = (std.simd.u8x32.splat('F'), std.simd.u8x32.splat('s'), std.simd.u8x32.splat('w'))
+    let i: u64 = 0
+    while i + 33 <= d.len() {
+        let (front, next) = (std.simd.u8x32.load(d, i), std.simd.u8x32.load(d, i + 1))
+        let hits = (((front == f) & (next == f)) | ((front == s) & (next == w))).bitmask()
+        while hits != 0 {
+            let at = i + hits.trailing_zeros().to_u64()
+            if release_at(d[at..]) is .Some(n) { return .Some(n) }
+            hits &= hits - 1
+        }
+        i += 32
+    }
+    while i < d.len() {
+        if release_at(d[i..]) is .Some(n) { return .Some(n) }
+        i += 1
+    }
+    .None
+}
+
+@inline
+priv fn release_at(d: [u8]) -> Option<u64> {
+    if std.bytes.starts_with(d, b"FFmpeg version ") {
+        // Builds from the repository put an n in front of a release, and have only a date or a hash otherwise.
+        let at: u64 = if d.len() > 15 && d[15] == 'n' { 16 } else { 15 }
+        let .Some((n, end)) = number_at(d, at) else { return .None }
+        return if end < d.len() && d[end] == '.' { .Some(n) } else { .None }
+    }
+    let unix = std.bytes.starts_with(d, b"swscale.so.")
+    if !unix && !std.bytes.starts_with(d, b"swscale-") { return .None }
+    let .Some((n, end)) = number_at(d, if unix { 11 } else { 8 }) else { return .None }
+    if n < 5 || (!unix && !std.bytes.starts_with(d[end..], b".dll")) { return .None }
+    .Some(n - 1)
+}
+
+/// A number of one or two digits, and where it ends.
+priv fn number_at(d: [u8], at: u64) -> Option<(u64, u64)> {
+    let (n, i) = (0u64, at)
+    while i < d.len() && i < at + 2 && d[i] >= '0' && d[i] <= '9' {
+        n = 10 * n + (d[i] - '0').to_u64()
+        i += 1
+    }
+    if i == at || (i < d.len() && d[i] >= '0' && d[i] <= '9') { .None } else { .Some((n, i)) }
+}
+
 /// Lets ffmpeg do the job. Only comes back when there is no ffmpeg, with the exit status for that: 127, as a shell has it.
 pub fn hand_over(s: Setting, args: Vec<std.bytes.Bytes>, why: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, dropin.system.Kernel } {
     let .Some(path) = find_other(s) else {

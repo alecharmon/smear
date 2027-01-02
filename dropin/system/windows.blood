@@ -135,6 +135,9 @@ priv fn win_broom(text: str) -> Broom needs { Kernel } {
     Broom {}
 }
 
+/// Whether the file of this program is one for x86-64 (PE Format, "Machine Types"). Nothing but Windows is asked.
+pub fn is_win_x64() -> bool needs { Kernel } { if std.os.target() is .Windows { Kernel.win_machine() == 0x8664 } else { false } }
+
 priv fn win_is_ordinary(path: str) -> bool needs { Kernel } {
     if std.os.target() is .Windows {
         provide { std.mem.Arena } { try { Kernel.win_is_ordinary(std.ffi.CStr.from_str(path)?) != 0 } catch { std.Malformed { .. } => false } }

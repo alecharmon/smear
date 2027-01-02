@@ -1,0 +1,158 @@
+/// Chains with colour filters. The sums are those of FFmpeg 6.1 on x86-64: dropin/tools/colour_chains.py --sums.
+namespace dropin
+
+priv const W: u64 = 48
+priv const H: u64 = 36
+
+/// A chain for a film of BT.709 in the narrow range. The processor is not asked, so this holds on all of them.
+priv fn chain_for(text: str, w: u64, h: u64, end: colour.Form, told: bool, cut: bool) -> Chain fails { Hand } {
+    let c = Chain.new(w, h, [1, 1])
+    c.tones = Tones { space: "bt709", end, told, cut }
+    c.add(read_nodes(text)?)?
+    c.end_tones(Span {})?
+    c
+}
+
+/// The forms of the samples on their way: each step that changes them or works on them, such as `Halved-Rgb*2` for two filters.
+priv fn way(c: Chain) -> str {
+    let out = ""
+    for s in c.steps {
+        if out != "" { out.push(" ") }
+        match s.deed {
+            .Tone => out.push("${s.from}-${s.to}*${s.tools[1] - s.tools[0]}")
+            .Size => out.push("size:${s.to}")
+            _ => out.push("move:${s.from}")
+        }
+    }
+    out
+}
+
+priv fn why_not(text: str, told: bool) -> str { match try chain_for(text, 640, 360, .Halved, told, false) { .Ok(_) => "", .Err(e) => e.why.clone() } }
+
+/// The sum of two small pictures after a chain.
+priv fn sum_of(text: str, end: colour.Form) -> u32 fails { Hand } {
+    let c = chain_for(text, W, H, end, true, false)?
+    let size = W * H * 3 / 2
+    let all: Vec<u8> = [((i * i * 7 + i / 48 * 13 + i * 31) >> 3).to_u8() for i in 0..2 * size]
+    let easel = Easel.new(c, W, H)?
+    let (one, two, out): (Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [])
+    for i in 0..2u64 {
+        easel.print(c, W, H, all.view_of()[i * size..(i + 1) * size], i, mut one, mut two)?
+        out.push_bytes(two)
+    }
+    std.hash.crc32(out)
+}
+
+test "chains of colour filters give FFmpeg's samples" {
+    assert sum_of("eq=saturation=1.2:contrast=1.05,colorbalance=rs=.05:bs=-.05,unsharp=5:5:0.5,vignette=PI/5", .Halved)? == 0xD5CF7723
+    assert sum_of("hflip,colorbalance=rs=.05,eq=contrast=1.1,curves=vintage,crop=32:24:8:6,vignette", .Halved)? == 0x696C0599
+    assert sum_of("transpose=1,curves=cross_process,pad=48:60:6:4:white,unsharp", .Rgb)? == 0x04F44165
+}
+
+test "samples change their form where FFmpeg changes it" {
+    let cases: Vec<(str, colour.Form, bool, str)> = [
+        ("eq=contrast=1.1,unsharp", .Halved, false, "Halved-Halved*2"),
+        ("eq=contrast=1.1,colorbalance=rs=.1,curves=lighter,unsharp,vignette", .Halved, false, "Halved-Halved*1 Halved-Halved*2 Halved-Halved*2"),
+        // Between two filters for red, green and blue colours stay full.
+        ("curves,eq,hflip,curves", .Halved, false, "Halved-Full*1 Full-Full*1 move:Full Full-Halved*1"),
+        ("curves,eq,format=yuv420p,curves", .Halved, false, "Halved-Halved*1 Halved-Halved*1 Halved-Halved*1"),
+        ("curves,vflip,vignette", .Halved, false, "Halved-Rgb*1 move:Rgb Rgb-Halved*1"),
+        // A vignette takes what comes, and a cut in front lets the filters behind it decide.
+        ("vignette,curves", .Halved, false, "Halved-Halved*1 Halved-Halved*1"),
+        ("vignette,curves", .Halved, true, "Halved-Halved*2"),
+        ("vignette", .Rgb, true, "Halved-Halved*1 Halved-Rgb*0"),
+        // So does a scaler.
+        ("scale=320:180,vignette,curves", .Halved, false, "size:Paired Paired-Halved*2"),
+        ("scale=320:180,eq,curves", .Halved, false, "size:Halved Halved-Halved*1 Halved-Halved*1"),
+        ("curves,format=yuv420p,scale=320:180,unsharp", .Halved, false, "Halved-Halved*1 size:Halved Halved-Halved*1"),
+        ("curves,unsharp", .Rgb, false, "Halved-Full*1 Full-Full*1 Full-Rgb*0"),
+    ]
+    for (text, end, cut, want) in cases {
+        let got = way(chain_for(text, 640, 360, end, true, cut)?).replace("Form.", "")
+        assert got == want
+    }
+    // Behind red, green and blue the matrix of the film is forgotten.
+    assert chain_for("curves", 640, 360, .Halved, true, false)?.tones.turned
+    assert !chain_for("eq,vignette", 640, 360, .Halved, false, false)?.tones.turned
+}
+
+test "colour filters that stay with FFmpeg" {
+    for (text, why) in [
+        ("curves=lighter", "without -pix_fmt yuv420p"), ("eq=contrast=1+n/10", "the number"), ("eq=contrast=1.1:eval=frame", "eval=frame"), ("eq=saturation=4", "the number"), ("eq=warmth=2", "with '2'"),
+        ("colorbalance=rs=2,format=yuv420p", "the number"), ("colorbalance=pl=1,format=yuv420p", "with '1'"), ("unsharp=4:5:1", ""), ("unsharp=15:15:1", ""), ("unsharp=5.5", "5.5 pixels"),
+        ("vignette=aspect=4/3", "with '4/3'"), ("vignette=mode=sideways", "mode=sideways"), ("vignette=pi/5", "the number"), ("vignette,fps=10", "counts pictures"),
+        ("curves=sepia,format=yuv420p", "sepia"), ("curves=r='0/0 2/1',format=yuv420p", "the number"), ("curves=r='0/0;1/1',format=yuv420p", "more than a chain"), ("curves=lighter:lighter,format=yuv420p", "without names"),
+        ("curves=interp=pchip,format=yuv420p", "pchip"), ("curves=psfile=a.acv,format=yuv420p", "a.acv"), ("lut3d=a.cube,format=yuv420p", "without a file"), ("lut3d=a.cube:interp=prism,format=yuv420p", "interp=prism"),
+        ("curves,scale=320:180,format=yuv420p", "larger or smaller"), ("curves,crop=321:200,format=yuv420p", "odd sides"), ("curves,crop=320:200:3:2,format=yuv420p", "odd sides"), ("hue=s=0", "not one of ours"),
+    ] {
+        let got = why_not(text, false)
+        assert got != "" && got.contains(why)
+    }
+    assert why_not("fps=10,vignette", false) == ""
+    assert why_not("curves=lighter", true) == ""
+    // The place behind the file is not that of the interpolation.
+    assert why_not("lut3d=a.cube:trilinear,format=yuv420p", false).contains("clut=trilinear")
+    // A chain that nobody made ready takes none of them.
+    let plain = Chain.new(640, 360, [1, 1])
+    assert (try plain.add(read_nodes("eq=contrast=1.1")?)) is .Err(_)
+}
+
+test "pictures that are left out keep their numbers in the grain" {
+    let c = Chain.new(640, 360, [1, 1])
+    c.tones = Tones { space: "bt709" }
+    c.add(read_nodes("vignette")?)?
+    assert c.tones.counts
+    assert (try c.end_tones(Span { skip: .Some(400_000) })) is .Err(_)
+    let still = Chain.new(640, 360, [1, 1])
+    still.tones = Tones { space: "bt709" }
+    still.add(read_nodes("vignette=dither=0")?)?
+    assert !still.tones.counts
+    still.end_tones(Span { skip: .Some(400_000) })?
+}
+
+test "only chains with a colour filter take the new way for pictures" {
+    assert tone_filters("scale=iw/2:-1")? is .None
+    assert tone_filters("crop=iw:ih*gte(a,1)")? is .None
+    let f = tone_filters("fps=2,eq=contrast=1.1")? ?? Filters {}
+    assert f.rate == .Some((2, 1)) && f.tones.len() == 2
+}
+
+test "filters for red, green and blue only follow FFmpeg 6" {
+    check_release(.Missing, "curves")?
+    check_release(.Number(6), "curves")?
+    for n in [4u64, 5, 7, 8, 9, 10] { assert (try check_release(.Number(n), "curves")) is .Err(_) }
+    assert (try check_release(.Untold, "curves")) is .Err(_)
+}
+
+/// What is read from a chain: `name(key=value|value)`, or nothing when it is left to ffmpeg.
+priv fn read_as(text: str) -> str {
+    let nodes = read_nodes(text) catch { _ => return "" }
+    let out = ""
+    for n in nodes {
+        out.push("${n.name}(")
+        for i in 0..n.given.len() {
+            let (key, value) = n.given[i]
+            if i > 0 { out.push("|") }
+            out.push(if key == "" { value.clone() } else { "$key=$value" })
+        }
+        out.push(")")
+    }
+    out
+}
+
+test "a table on another drive is named as for FFmpeg" {
+    // dropin/tools/table_paths.py compares such names with FFmpeg.
+    for (text, want) in [
+        (r"lut3d='C\:/a b/look.cube'", r"lut3d(C:/a b/look.cube)"), (r"lut3d=file='C\:/a/look.cube'", r"lut3d(file=C:/a/look.cube)"), (r"lut3d=C\\:/a/look.cube", r"lut3d(C:/a/look.cube)"),
+        (r"lut3d=file=C\\:/a/look.cube:interp=trilinear", r"lut3d(file=C:/a/look.cube|interp=trilinear)"), (r"lut3d='C\:\\a\\look.cube'", r"lut3d(C:\a\look.cube)"),
+        (r"lut3d=C\\:\\\\a\\\\look.cube", r"lut3d(C:\a\look.cube)"), (r"lut3d='C\:/a/look.cube:interp=nearest'", r"lut3d(C:/a/look.cube|interp=nearest)"),
+        (r"eq=gamma=1.1,lut3d='C\:/a,b/look.cube',vignette", r"eq(gamma=1.1)lut3d(C:/a,b/look.cube)vignette()"),
+        (r"lut3d='C\:/é.cube'", r"lut3d(C:/é.cube)"), (r"lut3d='C\:/x=y/look.cube'", r"lut3d(C:/x=y/look.cube)"),
+        // ffmpeg takes these for other names than they seem to be, and does not find them.
+        (r"lut3d='C\:\a\look.cube'", r"lut3d(C:alook.cube)"), (r"lut3d=C\:/a/look.cube", r"lut3d(C|/a/look.cube)"),
+    ] { assert read_as(text) == want }
+    for text in [
+        r"lut3d='C\:/look.cube", "lut3d='C\\:/look.cube'\\", r"lut3d= 'C\:/look.cube'", r"lut3d='C\:/look.cube' ,eq", r"lut3d='C\:/look.cube',,eq", r"lut3d='C\:/look.cube'[a]", r"curves=r='0/0 1\/1'",
+        r"crop=w='min(iw\,9)'", r"eq=gamma\=1.1",
+    ] { assert read_as(text) == "" }
+}
