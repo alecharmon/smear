@@ -118,28 +118,6 @@ test "what becomes of the metadata" {
     for odd in [["-map_metadata", "0"], ["-movflags", "frag_keyframe"]] { assert (try carry_by(["-i", "a.mp4", odd[0].clone(), odd[1].clone(), "b.mp4"])) is .Err(_) }
 }
 
-/// Distances between pictures that are each up to `most` units early or late. The errors repeat after 17 pictures.
-priv fn shaky(n: u64, step: f64, most: u64) -> Vec<(u64, u64)> {
-    let at = [(i.to_f64() * step + 0.5).floor().to_u64() + (i * 7 % 17) * most / 8 for i in 0..n]
-    [(1u64, at[i] - at[i - 1]) for i in 1..n]
-}
-
-priv fn is_rate(r: Option<Rate>, n: u64, per: u64) -> bool { if r is .Some(x) { x.n == n && x.per == per } else { false } }
-
-test "the rate behind the times of a camera" {
-    assert is_rate(steady_rate(shaky(90, 3000.0, 8), 90000), 30, 1)
-    assert is_rate(steady_rate(shaky(300, 1500.0, 4), 90000), 60, 1)
-    assert is_rate(steady_rate(shaky(90, 3003.0, 2), 90000), 30000, 1001)
-    assert is_rate(steady_rate(shaky(90, 3750.0, 9), 90000), 24, 1)
-    // Too few pictures, errors of a fifth of a picture, two rates, and no times at all.
-    assert steady_rate(shaky(20, 3000.0, 8), 90000) is .None
-    assert steady_rate(shaky(90, 3000.0, 700), 90000) is .None
-    assert steady_rate([(40, 1500), (60, 3750)], 90000) is .None
-    assert steady_rate([(90, 0)], 90000) is .None
-    assert steady_rate([], 90000) is .None
-    assert steady_rate([(90, 3000)], 0) is .None
-}
-
 test "a part with pictures at uneven times" {
     let packets = [mp4.Packet { dts: i.to_i64() * 3000 + (i % 3).to_i64() * 100, pts: i.to_i64() * 3000 + (i % 3).to_i64() * 100, key: i % 10 == 0, duration: 3000, size: 1, pos: i, entry: 1 } for i in 0..40u64]
     let l = Lane { stream: Stream { input: 0, number: 0 }, kind: .Video, packets, numbers: 0, shift: 0, lead: 0, scale: 90000, begin: 0, clock: 0, rest: 0, more: false, mixed: false }

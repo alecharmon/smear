@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare MP4, MOV and M4A probe queries with a separate ffprobe.
 
-Use Python 3.10+ and ffmpeg with libx264, AAC and libmp3lame. Each check
+Use Python 3.10+ and ffmpeg with libx264, libx265, AAC and libmp3lame. Each check
 requires both byte-for-byte output and the expected SMEAR_SAY route.
 """
 
@@ -17,6 +17,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "dropin" / "tools"))
+import android_media
 import ffmpeg_reference
 
 DURATION = "-show_entries format=duration -of csv=p=0"
@@ -53,6 +54,9 @@ FULL = (
     "-show_entries stream_disposition=default,multilayer:stream_tags=vendor_id,language -of json",
     "-show_entries format_tags=major_brand,encoder -of json",
     "-select_streams v:0 -show_entries packet=pts_time,duration_time -of csv=p=0",
+    "-select_streams v:0 -show_entries stream_side_data=rotation -of default=nw=1:nk=1",
+    "-select_streams v:0 -show_entries stream=width,height:stream_side_data=rotation -of csv=p=0",
+    "-show_entries format_tags -of json",
 )
 
 
@@ -79,7 +83,7 @@ def main():
     version = subprocess.check_output([ref, "-version"], env=clean, text=True).splitlines()[0]
     print(version)
     six = bool(re.match(r"ffprobe version 6\.1\b", version))
-    nine = bool(re.match(r"ffprobe version 9\.(?:0\.\d+|1(?:\.0)?) ", version))
+    nine = bool(re.match(r"ffprobe version 9\.(?:0\.\d+|1(?:\.0)?|1-(?:full|essentials)_build-www\.gyan\.dev) ", version))
     full = six or nine
 
     with tempfile.TemporaryDirectory() as work:
@@ -161,7 +165,24 @@ def main():
                     continue
                 check(name, query)
                 native += 1
+
+        # HEVC, turned or not, and films laid out as Android writes them.
+        hevc = "-c:v libx265 -tag:v hvc1 -x265-params log-level=error"
+        make("hevc.mp4", hevc)
+        make("ten.mov", f"{hevc} -pix_fmt yuv420p10le -an")
+        subprocess.run([gen, "-v", "error", "-nostdin", "-display_rotation", "90", "-i", "hevc.mp4", "-c", "copy", "-tag:v", "hvc1", "turned.mp4"],
+                       env=clean, cwd=work, check=True, timeout=45)
+        android_media.main(Path(work) / "android")
+        films = ["steady", "turned", "fast", "late", "slow_clock", "untagged"]
+        for name in ["hevc.mp4", "ten.mov", "turned.mp4", *(f"android/{x}.mp4" for x in films)]:
+            for query in SELECTED + (FULL if full else ()):
+                check(name, query)
+                native += 1
         checks = [("high.mp4", "-count_frames -show_entries stream=nb_read_frames -of csv=p=0")]
+        # Names of another maker, values of a rare type and other samples go to ffprobe.
+        make("wide.mp4", f"{hevc} -pix_fmt yuv422p10le")
+        checks += [(f"android/{x}.mp4", DURATION) for x in ("other_maker", "rare_value")]
+        checks += [("wide.mp4", DURATION)] if not six else []
         make("sound.mp3", "-vn -ac 1")
         if six:
             check("sound.mp3", DURATION)

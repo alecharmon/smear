@@ -3,7 +3,7 @@
 /// Every box is one that is known here, or ffprobe does the job: some boxes change times and names, and a new one may do so too.
 namespace probe
 
-priv const KNOWN_TOP: str = "mvhd trak udta iods"
+priv const KNOWN_TOP: str = "mvhd trak udta iods meta"
 priv const KNOWN_TRACK: str = "tkhd edts mdia tref"
 priv const KNOWN_MEDIA: str = "mdhd hdlr minf"
 priv const KNOWN_INFORMATION: str = "vmhd smhd nmhd gmhd sthd dinf stbl hdlr"
@@ -11,6 +11,9 @@ priv const KNOWN_TABLE: str = "stsd stts ctts stss stsc stsz stz2 stco co64 sdtp
 
 /// Longer lists take much memory.
 priv const MOST_PACKETS: u64 = 20_000_000
+
+/// So many packets at the beginning tell in which order pictures come.
+priv const FEW: u64 = 300
 
 priv fn known(d: [u8], s: mp4.Span, names: str) fails { mp4.Bad, Hand } {
     let list = names.split(" ")
@@ -102,9 +105,9 @@ fn set(mut tags: Vec<(str, str)>, key: str, value: str) {
     tags.push((key.clone(), value.clone()))
 }
 
-/// Beside texts there can be a cover, and chapters in the form of Nero.
+/// Beside texts there can be a cover, chapters in the form of Nero, and values that are passed over.
 @derive(Copy)
-priv struct Extras { covers: u64 = 0, nero: Option<mp4.Span> = .None }
+priv struct Extras { covers: u64 = 0, nero: Option<mp4.Span> = .None, passed: bool = false }
 
 priv fn titles(d: [u8], user: mp4.Span, brand: str, mut out: Vec<(str, str)>, mut extras: Extras) fails { mp4.Bad, Hand } {
     let at = user.at
@@ -112,6 +115,11 @@ priv fn titles(d: [u8], user: mp4.Span, brand: str, mut out: Vec<(str, str)>, mu
     let twin: Option<str> = .None
     while mp4.next_atom(d, mut at, user.at + user.len)? is .Some(a) {
         let kind = d[a.body.at - 4..a.body.at]
+        if is_silent(kind) { continue }
+        if brand != "qt  " && std.bytes.eq(kind, b"\xA9xyz") {
+            add_place(d, a.body, mut out)?
+            continue
+        }
         if kind[0] == 0xA9 {
             // One language only: more than one is one text behind the other.
             if brand != "qt  " || a.body.len < 4 || mp4.get16(d, a.body, 0)? + 4 != a.body.len { fail hand("the input has metadata of an old form") }
@@ -135,10 +143,11 @@ priv fn titles(d: [u8], user: mp4.Span, brand: str, mut out: Vec<(str, str)>, mu
 }
 
 /// The box `meta`: a list of texts, each under four letters, or under a number that counts in a list of names in front of it (QuickTime File Format, "Metadata").
-priv fn meta_titles(d: [u8], meta: mp4.Span, mut out: Vec<(str, str)>, mut extras: Extras) fails { mp4.Bad, Hand } {
-    if meta.len < 4 || mp4.get32(d, meta, 0)? != 0 { fail hand("the input has metadata of an old form") }
+/// `phone` is the form in which Android writes it beside the tracks, without a version in front.
+priv fn meta_titles(d: [u8], meta: mp4.Span, mut out: Vec<(str, str)>, mut extras: Extras, phone: bool = false) fails { mp4.Bad, Hand } {
+    if phone { check_phone(d, meta)? } else if meta.len < 4 || mp4.get32(d, meta, 0)? != 0 { fail hand("the input has metadata of an old form") }
     let names: Option<Vec<str>> = .None
-    let x = meta.at + 4
+    let x = meta.at + (if phone { 0 } else { 4 })
     while mp4.next_atom(d, mut x, meta.at + meta.len)? is .Some(b) {
         let name = mp4.tag_text(b.kind)
         if name == "hdlr" || name == "free" { continue }
@@ -150,6 +159,7 @@ priv fn meta_titles(d: [u8], meta: mp4.Span, mut out: Vec<(str, str)>, mut extra
                 list.push(clean(d[k.body.at..k.body.at + k.body.len])?)
             }
             if mp4.get32(d, b.body, 4)? != list.len() { fail hand("the input has metadata of a rare form") }
+            if phone { for name in list { if !is_phone_name(name) { fail hand("the input has the metadata '$name'") } } }
             names = .Some(move list)
             continue
         }
@@ -197,6 +207,13 @@ priv fn one_title(d: [u8], c: mp4.Atom, names: Option<Vec<str>>, mut out: Vec<(s
         let n: u64 = 0
         for b in body { n = n << 8 | b.to_u64() }
         "$n"
+    } else if names is .Some(_) && form != 1 {
+        // ffprobe passes over whole numbers of 32 bits, with a warning.
+        if form == 67 && body.len() == 4 {
+            extras.passed = true
+            return
+        }
+        float_text(form, body) ?? fail rare
     } else {
         if form != 1 || body.is_empty() { fail rare }
         clean(body)?
@@ -204,15 +221,15 @@ priv fn one_title(d: [u8], c: mp4.Atom, names: Option<Vec<str>>, mut out: Vec<(s
     set(mut out, key, value)
 }
 
-/// The packets of a track that ffprobe lists, with the times it gives them.
-pub struct Lane { pub packets: Vec<mp4.Packet>, pub shift: i64, pub start: i64, pub whole: u64, pub sum: u64, pub edited: bool, pub beyond: bool }
+/// The packets of a track that ffprobe lists, with the times it gives them. `many` counts them, and only the first [[FEW]] of them are kept when no list is wanted: an hour of film has some 300,000.
+pub struct Lane { pub packets: Vec<mp4.Packet>, pub skip: u64, pub many: u64, pub shift: i64, pub start: i64, pub whole: u64, pub sum: u64, pub edited: bool, pub beyond: bool }
 
 priv fn is_video(t: mp4.Track) -> bool { t.handler == mp4.VIDEO }
 priv fn is_audio(t: mp4.Track) -> bool { t.handler == mp4.AUDIO }
 
 /// Follows the edit list as ffmpeg does; `docs/dropin.md` tells how that was found ("What a copy keeps"). Sound is read from one second before the part that is shown, pictures from the key picture before it,
 /// and pictures count from the first one that is shown.
-priv fn lane_of(m: mp4.Movie, i: u64) -> Lane fails { mp4.Bad, Hand } {
+priv fn lane_of(m: mp4.Movie, i: u64, every: bool) -> Lane fails { mp4.Bad, Hand } {
     let t = m.tracks[i]
     let (pause, from, sum): (u64, Option<i64>, u64) = (0, .None, 0)
     for e in t.edits {
@@ -233,24 +250,54 @@ priv fn lane_of(m: mp4.Movie, i: u64) -> Lane fails { mp4.Bad, Hand } {
     let front = mp4.time(mp4.scale(pause, t.timescale, m.timescale)?)?
     let shown = mp4.time(mp4.scale(sum - pause, t.timescale, m.timescale)?)?
     let end = if edited { first + shown } else { std.i64.MAX }
-    let all: Vec<mp4.Packet> = Vec.with_capacity(mp4.count(m, i))
+    let most = if every { std.u64.MAX } else { FEW }
+    let list: Vec<mp4.Packet> = Vec.with_capacity(std.num.min(mp4.count(m, i), most))
     let walk = mp4.Samples.new(i)
     let lowest = std.i64.MAX
     // The first time that is shown, and the key picture before the place where the edit begins.
     let opening = std.i64.MAX
-    let skip: u64 = 0
+    let (n, skip, last, whole): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let behind: i64 = 0
     // Times to show that lie before those for decoding: ffprobe moves the latter.
     let early = false
+    // What lies behind the end of the edit is listed by ffprobe in part, by rules that are not in its manual: packets there with others behind them that are shown, and those at the very end.
+    let (passed, mixed, rest) = (false, false, false)
+    let (video, audio) = (is_video(t), is_audio(t))
     while walk.next(m)? is .Some(k) {
         if k.entry != 1 { fail hand("a track of the input changes its settings") }
         lowest = std.num.min(lowest, k.pts)
         // Packets without anything in them are not listed.
-        if k.pts < k.dts || (k.size == 0 && (is_video(t) || is_audio(t))) { early = true }
+        if k.pts < k.dts || (k.size == 0 && (video || audio)) { early = true }
         if k.pts >= first { opening = std.num.min(opening, k.pts) }
-        if is_video(t) && k.key && k.pts <= first { skip = all.len() }
-        all.push(k)
+        if (video && k.key && k.pts <= first) || (audio && edited && k.pts <= first - t.timescale.to_i64()) {
+            skip = n
+            list.clear()
+        }
+        if list.len() < most { list.push(k) }
+        if k.pts < end {
+            mixed = passed
+            rest = false
+            last = n + 1
+        } else {
+            passed = true
+            // The last sample of a text is often empty and without a length, at the very end. It is not listed.
+            if k.duration > 0 || video || audio { rest = true }
+        }
+        whole += k.duration
+        behind = k.dts + k.duration.to_i64()
+        n += 1
+        // The rest of a plain track only adds to the sums, and those stand in its tables.
+        if n == most && first == 0 && k.pts > 0 {
+            if plain_length(m.head.view_of(), t, end) is .Some(long) {
+                n = t.samples
+                last = n
+                whole = long
+                behind = mp4.time(long)?
+                break
+            }
+        }
     }
-    if all.is_empty() { fail hand("a track of the input is empty") }
+    if n == 0 { fail hand("a track of the input is empty") }
     // Tables that tell less or more than there are packets are damaged, and what ffprobe makes of them is not in its manual.
     for (table, name) in [(t.times, "stts"), (t.shifts, "ctts")] {
         let n: u64 = 0
@@ -258,28 +305,33 @@ priv fn lane_of(m: mp4.Movie, i: u64) -> Lane fails { mp4.Bad, Hand } {
         if table.count > 0 && n != t.samples { fail hand("the table $name of the input has another number of packets") }
     }
     if edited && opening == std.i64.MAX { fail hand("a track of the input shows nothing") }
-    if is_audio(t) && edited { for j in 0..all.len() { if all[j].pts <= first - t.timescale.to_i64() { skip = j } } }
-    let whole: u64 = 0
-    for k in all { whole += k.duration }
     // Pictures count from the first one that is shown, not from where the edit begins.
     let origin = if !edited { 0 } else if is_video(t) { opening } else { first }
-    let last: u64 = 0
-    for j in 0..all.len() { if all[j].pts < end { last = j + 1 } }
-    // What lies behind the end of the edit is listed by ffprobe in part, by rules that are not in its manual.
-    let beyond = early || (is_audio(t) && t.shifts.count > 0)
-    for k in all.view_of()[..last] { if k.pts >= end { beyond = true } }
-    // The last sample of a text is often empty and without a length, at the very end. It is not listed.
-    for k in all.view_of()[last..] { if k.duration > 0 || is_video(t) || is_audio(t) { beyond = true } }
+    let beyond = early || mixed || rest || (audio && t.shifts.count > 0)
     if skip >= last { fail hand("a track of the input shows nothing") }
-    let list = all.slice(skip, last)
+    list.truncate(last - skip)
     let shift = front - origin
-    if t.shifts.count == 0 && edited && t.handler != mp4.tag("sbtl") && t.codec != "ac3" {
+    if every && t.shifts.count == 0 && edited && t.handler != mp4.tag("sbtl") && t.codec != "ac3" {
         // The last packet lasts to the end of the whole edit list, of the track or of its packets, whichever comes first.
-        let stop = std.num.min(std.num.min(mp4.time(mp4.scale(sum, t.timescale, m.timescale)?)?, mp4.time(t.duration)?), all[all.len() - 1].dts + all[all.len() - 1].duration.to_i64())
+        let stop = std.num.min(std.num.min(mp4.time(mp4.scale(sum, t.timescale, m.timescale)?)?, mp4.time(t.duration)?), behind)
         let z = list.len() - 1
         if stop > list[z].pts + shift { list[z].duration = (stop - list[z].pts - shift).to_u64() } else if z > 0 { list[z].duration = list[z - 1].duration }
     }
-    Lane { packets: move list, shift, start: if edited { front } else { lowest }, whole, sum: mp4.scale(sum, t.timescale, m.timescale)?, edited, beyond }
+    Lane { packets: move list, skip, many: last - skip, shift, start: if edited { front } else { lowest }, whole, sum: mp4.scale(sum, t.timescale, m.timescale)?, edited, beyond }
+}
+
+/// How long all packets of a track are together, when they are shown in the order of the file and before `end`, all have something in them and belong to one entry.
+priv fn plain_length(d: [u8], t: mp4.Track, end: i64) -> Option<u64> {
+    if t.shifts.count > 0 || t.frames != 1 || t.size_bits != 32 || t.present != t.samples { return .None }
+    for k in 0..t.groups.count { if std.bytes.load_u32_be(d, t.groups.at + 12 * k + 8) != 1 { return .None } }
+    if t.fixed_size == 0 { for k in 0..t.sizes.count { if std.bytes.load_u32_be(d, t.sizes.at + 4 * k) == 0 { return .None } } }
+    let (long, each): (u64, u64) = (0, 0)
+    for k in 0..t.times.count {
+        each = std.bytes.load_u32_be(d, t.times.at + 8 * k + 4).to_u64()
+        long = long.saturating_add(std.bytes.load_u32_be(d, t.times.at + 8 * k).to_u64() * each)
+    }
+    if long >= mp4.TIME_LIMIT.to_u64() || long - each >= end.to_u64() { return .None }
+    .Some(long)
 }
 
 /// The rate that all distances between pictures fit, when they are all the same.
@@ -299,27 +351,64 @@ priv fn even_rate(d: [u8], t: mp4.Track) -> Option<Rate> {
     .Some(Rate { n: t.timescale / g, per: step / g })
 }
 
+/// The rate that all distances between pictures fit exactly, as when a picture is missing here and there, unless it is a very high one.
+priv fn common_rate(d: [u8], t: mp4.Track) -> Option<Rate> {
+    let step: u64 = 0
+    for k in 0..t.times.count { step = mp4.gcd(step, std.bytes.load_u32_be(d, t.times.at + 8 * k + 4).to_u64()) }
+    if step == 0 || t.timescale > 121 * step { return .None }
+    let g = mp4.gcd(t.timescale, step)
+    .Some(Rate { n: t.timescale / g, per: step / g })
+}
+
+/// Rates at which phones film.
+priv const CAMERAS: [(u64, u64); 9] = [(24000, 1001), (24, 1), (25, 1), (30000, 1001), (30, 1), (60000, 1001), (60, 1), (120, 1), (240, 1)]
+
+/// The rate behind the times of a camera, by the first pictures. Few pictures are a close call, and so are rates at which phones do not film.
+priv fn camera_rate(d: [u8], t: mp4.Track) -> Option<Rate> {
+    if t.shifts.count > 0 || t.samples < 45 { return .None }
+    let steps: Vec<(u64, u64)> = [(std.bytes.load_u32_be(d, t.times.at + 8 * k).to_u64(), std.bytes.load_u32_be(d, t.times.at + 8 * k + 4).to_u64()) for k in 0..std.num.min(t.times.count, 200)]
+    let found = steady_rate(steps, t.timescale)
+    if found is .Some(r) { for x in CAMERAS { if x == (r.n, r.per) { return found } } }
+    .None
+}
+
 /// Rates that films have.
-priv const RATES: [(u64, u64); 12] = [(10, 1), (12, 1), (15, 1), (24000, 1001), (24, 1), (25, 1), (30000, 1001), (30, 1), (48, 1), (50, 1), (60000, 1001), (60, 1)]
+priv const RATES: [(u64, u64); 13] = [(10, 1), (12, 1), (15000, 1001), (15, 1), (24000, 1001), (24, 1), (25, 1), (30000, 1001), (30, 1), (48, 1), (50, 1), (60000, 1001), (60, 1)]
 
 /// The rate behind times that were rounded to thousandths of a second, as in films that come from Matroska. Every picture has to lie where one usual rate puts it, and all others have to miss at least one clearly:
 /// what ffprobe makes of films that fit two rates is not certain.
-fn rounded_rate(l: Vec<mp4.Packet>, scale: u64) -> Option<Rate> {
-    if l.len() < 24 { return .None }
+fn rounded_rate(d: [u8], t: mp4.Track, l: Lane) -> Option<Rate> {
+    if l.many < 24 { return .None }
+    // Few pictures at times that were not rounded are a close call.
+    if l.many < 45 { for k in 0..t.times.count { if std.bytes.load_u32_be(d, t.times.at + 8 * k + 4).to_u64() * 1000 % t.timescale != 0 { return .None } } }
     let found: Option<Rate> = .None
     for (n, per) in RATES {
-        let far: f64 = 0.0
-        for i in 0..l.len() {
-            let t = (l[i].dts - l[0].dts).to_f64() / scale.to_f64()
-            far = std.f64.max(far, std.f64.abs(t - (i * per).to_f64() / n.to_f64()))
-            if far > 0.0015 { break }
-        }
+        let far = furthest(d, t, l, n, per)
         if far > 0.0015 { continue }
         // The first picture was rounded too.
         if far > 0.00105 || found is .Some(_) { return .None }
         found = .Some(Rate { n, per })
     }
     found
+}
+
+/// By how many seconds a picture of the lane misses its place at this rate at most. Not looked at any further once it is too much.
+priv fn furthest(d: [u8], t: mp4.Track, l: Lane, n: u64, per: u64) -> f64 {
+    let (far, at, ticks): (f64, u64, u64) = (0.0, 0, 0)
+    for k in 0..t.times.count {
+        let each = std.bytes.load_u32_be(d, t.times.at + 8 * k + 4).to_u64()
+        for _ in 0..std.bytes.load_u32_be(d, t.times.at + 8 * k) {
+            if at >= l.skip {
+                let i = at - l.skip
+                if i == l.many { return far }
+                far = std.f64.max(far, std.f64.abs(ticks.to_f64() / t.timescale.to_f64() - (i * per).to_f64() / n.to_f64()))
+                if far > 0.0015 { return far }
+                ticks += each
+            }
+            at += 1
+        }
+    }
+    far
 }
 
 /// Colours that the file tells beside its stream.
@@ -687,7 +776,20 @@ priv fn read_movie(name: str, fd: std.os.Fd, m: mp4.Movie, front: [u8], packets:
     if when > 0 { r.tags.push(("creation_time", date_of(when)?)) }
     let extras = Extras {}
     let told_by = chapter_track(d, m)?
-    titles(d, m.user, brand, mut r.tags, mut extras)?
+    // Beside each other, and ffprobe shows them in the order of the file.
+    let (users, notes, at): (u64, u64, u64) = (0, 0, m.moov.at)
+    while mp4.next_atom(d, mut at, m.moov.at + m.moov.len)? is .Some(x) {
+        if x.kind == mp4.tag("udta") {
+            users += 1
+            titles(d, x.body, brand, mut r.tags, mut extras)?
+        } else if x.kind == mp4.tag("meta") {
+            if brand == "qt  " { fail hand("the input has the box 'meta'") }
+            notes += 1
+            meta_titles(d, x.body, mut r.tags, mut extras, true)?
+            if extras.passed { r.warned = true }
+        }
+    }
+    if users > 1 || notes > 1 { fail hand("the input has metadata in several places") }
     let lanes: Vec<Lane> = []
     let total: u64 = 0
     for i in 0..m.tracks.len() {
@@ -695,7 +797,7 @@ priv fn read_movie(name: str, fd: std.os.Fd, m: mp4.Movie, front: [u8], packets:
         if total > MOST_PACKETS { fail hand("the input has very many packets") }
         let t = m.tracks[i]
         if t.outside || t.missing > 0 || t.frames != 1 { fail hand("a track of the input is incomplete or of an old form") }
-        lanes.push(lane_of(m, i)?)
+        lanes.push(lane_of(m, i, packets || (!is_video(t) && !is_audio(t)))?)
     }
     let (from, to) = (std.i64.MAX, std.i64.MIN)
     // Where and when the first packet of all lies.
@@ -774,7 +876,7 @@ priv fn read_movie(name: str, fd: std.os.Fd, m: mp4.Movie, front: [u8], packets:
         s.start = .Some(l.start)
         s.frames = t.samples
         // Those with names of chapters are never listed.
-        s.counted_packets = if told_by == .Some(i) { 0 } else { l.packets.len() }
+        s.counted_packets = if told_by == .Some(i) { 0 } else { l.many }
         if l.beyond { s.vague = "the packets of the input have times of a rare kind, or go on behind the end of the edit list" }
         let begin = mp4.scale_signed(l.start, 1_000_000, t.timescale)?
         from = std.num.min(from, begin)
@@ -799,7 +901,7 @@ priv fn read_movie(name: str, fd: std.os.Fd, m: mp4.Movie, front: [u8], packets:
 /// How many pictures at most come in front of one in the file that are shown behind it, among the first ones.
 priv fn waits(l: Vec<mp4.Packet>) -> u64 {
     let most: u64 = 0
-    for i in 0..std.num.min(l.len(), 300) {
+    for i in 0..std.num.min(l.len(), FEW) {
         let n: u64 = 0
         for j in i.saturating_sub(32)..i { if l[j].pts > l[i].pts { n += 1 } }
         most = std.num.max(most, n)
@@ -835,9 +937,9 @@ priv fn describe(mut s: Stream, m: mp4.Movie, i: u64, e: mp4.Span, l: Lane, fd: 
         if !"avc1 hvc1 hev1 av01 vp09".split(" ").contains(mp4.tag_text(t.format)) { fail hand("the pictures of the input are ${t.codec}") }
         let first = if s.codec == "vp9" { read_some(fd, l.packets[0].pos, 64)? } else { std.bytes.Bytes.new() }
         dress_video(mut s, d, e, t, first.view_of())?
-        // Behind the name of the encoder there are zeros, then the depth and that there is no table of colours.
+        // Behind the name of the encoder there are zeros, then the depth and that there is no table of colours. Android writes no name and then spaces.
         let name = d[e.at + 42..e.at + 74]
-        for x in name[std.num.min(name[0].to_u64() + 1, 32)..] { if x != 0 { fail hand("the entry of the pictures is of a rare form") } }
+        for x in name[std.num.min(name[0].to_u64() + 1, 32)..] { if x != 0 && (x != ' ' || name[0] != 0) { fail hand("the entry of the pictures is of a rare form") } }
         if mp4.get32(d, e, 74)? != 0x18FFFF { fail hand("the entry of the pictures is of a rare form") }
         // Decoder and reader find out by themselves when pictures wait longer than the stream tells.
         if s.looks.waiting is .Some(n) { if waits(l.packets) > n { s.doubts.push(("has_b_frames", "pictures of the input wait longer than they say")) } }
@@ -849,12 +951,15 @@ priv fn describe(mut s: Stream, m: mp4.Movie, i: u64, e: mp4.Span, l: Lane, fd: 
             s.sides.push(("Display Matrix", fields))
         }
         if even_rate(d, t) is .Some(x) { s.usual = x } else {
-            s.uneven = true
-            if rounded_rate(l.packets, t.timescale) is .Some(x) { s.usual = x } else { s.doubts.push(("r_frame_rate", "the pictures come at uneven times")) }
+            // Pictures that are decoded in the order in which they are shown each last until the next one.
+            s.uneven = t.shifts.count > 0
+            let rate = common_rate(d, t)
+            if rate is .None { rate = rounded_rate(d, t, l) }
+            if rate is .None { rate = camera_rate(d, t) }
+            if rate is .Some(x) { s.usual = x } else { s.doubts.push(("r_frame_rate", "the pictures come at uneven times")) }
         }
-        let g = std.num.max(mp4.gcd(t.samples * t.timescale, l.whole), 1)
-        s.mean = Rate { n: t.samples * t.timescale / g, per: l.whole / g }
-        if s.mean.n > 1 << 31 || s.mean.per > 1 << 31 { s.doubts.push(("avg_frame_rate", "the mean rate of the pictures has very large numbers")) }
+        // Long films at uneven times: no number above 2^31 - 1.
+        s.mean = nearest(t.samples * t.timescale, l.whole, (1 << 31) - 1)
     } else if is_audio(t) {
         dress_audio(mut s, m, i, e)?
         if late { fail hand("the sound of the input comes late in the file") }

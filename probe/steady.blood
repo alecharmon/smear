@@ -3,7 +3,7 @@
 /// A phone writes down when each picture was taken, so the distances between them differ a little while the rate is meant to be 30 or 60. ffmpeg names one rate for such a film ("tbr"). How it
 /// chooses was not looked up but measured on made films: nearly always it names the usual rate to whose places the times keep the steadiest distance. Close calls, as between 30 and 30000/1001,
 /// can go either way there, so nothing is said here unless one rate fits much better than every other.
-namespace dropin
+namespace probe
 
 /// So many distances are looked at, one number after the other.
 priv const LOOKS: [u64; 6] = [20, 30, 45, 60, 90, 150]
@@ -38,7 +38,7 @@ priv fn usual_rates() -> Vec<Rate> {
 }
 
 /// The rate of pictures with these distances, each with the number of times that it follows itself, in units of one in `scale` seconds; nothing when it is a close call.
-fn steady_rate(steps: Vec<(u64, u64)>, scale: u64) -> Option<Rate> {
+pub fn steady_rate(steps: Vec<(u64, u64)>, scale: u64) -> Option<Rate> {
     let most = LOOKS[LOOKS.len() - 1]
     let (times, at): (Vec<f64>, u64) = ([], 0)
     for (n, each) in steps {

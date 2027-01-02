@@ -1,0 +1,112 @@
+/// Films as phones write them: the rate behind uneven times, and the boxes in the header.
+namespace probe
+
+/// Distances between pictures that are each up to `most` units early or late. The errors repeat after 17 pictures.
+priv fn shaky(n: u64, step: f64, most: u64) -> Vec<(u64, u64)> {
+    let at = [(i.to_f64() * step + 0.5).floor().to_u64() + (i * 7 % 17) * most / 8 for i in 0..n]
+    [(1u64, at[i] - at[i - 1]) for i in 1..n]
+}
+
+priv fn is_rate(r: Option<Rate>, n: u64, per: u64) -> bool { if r is .Some(x) { x.n == n && x.per == per } else { false } }
+
+test "the rate behind the times of a camera" {
+    assert is_rate(steady_rate(shaky(90, 3000.0, 8), 90000), 30, 1)
+    assert is_rate(steady_rate(shaky(300, 1500.0, 4), 90000), 60, 1)
+    assert is_rate(steady_rate(shaky(90, 3003.0, 2), 90000), 30000, 1001)
+    assert is_rate(steady_rate(shaky(90, 3750.0, 9), 90000), 24, 1)
+    // Too few pictures, errors of a fifth of a picture, two rates, and no times at all.
+    assert steady_rate(shaky(20, 3000.0, 8), 90000) is .None
+    assert steady_rate(shaky(90, 3000.0, 700), 90000) is .None
+    assert steady_rate([(40, 1500), (60, 3750)], 90000) is .None
+    assert steady_rate([(90, 0)], 90000) is .None
+    assert steady_rate([], 90000) is .None
+    assert steady_rate([(90, 3000)], 0) is .None
+}
+
+priv fn in_fours(xs: Vec<u64>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for x in xs { out.push_u32_be(x.to_u32()) }
+    out.into_vec()
+}
+
+/// The box `meta` as Android writes it: names, each with the type and the bytes of its value.
+priv fn notes(list: Vec<(str, u64, str)>, handler: str = "mdta") -> Vec<u8> {
+    let (keys, values) = (std.bytes.Bytes.from_vec(in_fours([0, list.len()])), std.bytes.Bytes.new())
+    for i in 0..list.len() {
+        keys.push_bytes(mp4.boxed("mdta", list[i].0))
+        let data = std.bytes.Bytes.from_vec(in_fours([list[i].1, 0]))
+        data.push_str(list[i].2)
+        let inner = mp4.boxed("data", data)
+        values.push_bytes(in_fours([inner.len() + 8, i + 1]))
+        values.push_bytes(inner)
+    }
+    let h = std.bytes.Bytes.from_vec(in_fours([0, 0]))
+    h.push_str(handler)
+    h.push_bytes([0u8; 13])
+    let out = std.bytes.Bytes.from_vec(mp4.boxed("hdlr", h))
+    out.push_bytes(mp4.boxed("keys", keys))
+    out.push_bytes(mp4.boxed("ilst", values))
+    out.into_vec()
+}
+
+priv fn read_notes(d: [u8]) -> (Vec<(str, str)>, bool) fails { mp4.Bad, Hand } {
+    let (out, extras): (Vec<(str, str)>, Extras) = ([], Extras {})
+    meta_titles(d, mp4.Span { at: 0, len: d.len() }, mut out, mut extras, true)?
+    (out, extras.passed)
+}
+
+priv fn no_notes(d: [u8]) -> bool {
+    try {
+        let _ = read_notes(d)?
+        false
+    } catch { _ => true }
+}
+
+test "names and values that Android writes" {
+    let (said, passed) = read_notes(notes([("com.android.version", 1, "10"), ("com.android.capture.fps", 23, "\x41\x70\x00\x00")]))?
+    assert said == [("com.android.version", "10"), ("com.android.capture.fps", "15.000000")]
+    assert !passed
+    // ffprobe passes over a whole number, with a warning.
+    let (few, warned) = read_notes(notes([("com.android.video.temporal_layers_count", 67, "\x00\x00\x00\x03"), ("com.android.version", 1, "10")]))?
+    assert few == [("com.android.version", "10")]
+    assert warned
+}
+
+test "what other systems write and values of other types are left to ffprobe" {
+    let lists: Vec<Vec<(str, u64, str)>> = [[("com.example.model", 1, "x")], [("com.android.version", 1, "10"), ("com.example.model", 1, "x")], [("com.android.version", 13, "x")], [("com.android.capture.fps", 23, "x")], [("com.android.version", 1, "")]]
+    for list in lists { assert no_notes(notes(list)) }
+    assert no_notes(notes([("com.android.version", 1, "10")], "mdir"))
+    for d in ["", "\x00\x00\x00\x00", "\x00\x00\x00\x08hdlr"] { assert no_notes(d) }
+}
+
+priv fn read_user(name: [u8], text: str, language: u64 = 0x15C7, brand: str = "mp42") -> Vec<(str, str)> fails { mp4.Bad, Hand } {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be((12 + text.len()).to_u32())
+    b.push_bytes(name)
+    b.push_u16_be(text.len().to_u16())
+    b.push_u16_be(language.to_u16())
+    b.push_str(text)
+    let (out, extras): (Vec<(str, str)>, Extras) = ([], Extras {})
+    titles(b.view_of(), mp4.Span { at: 0, len: b.len() }, brand, mut out, mut extras)?
+    out
+}
+
+priv fn no_user(name: [u8], text: str, language: u64 = 0x15C7, brand: str = "mp42") -> bool {
+    try {
+        let _ = read_user(name, text, language, brand)?
+        false
+    } catch { _ => true }
+}
+
+test "the place of a film, and boxes that only a maker knows" {
+    let place = "+10.0000-020.0000/"
+    assert read_user(b"\xA9xyz", place)? == [("location", place.clone()), ("location-eng", place.clone())]
+    assert read_user(b"\xA9xyz", place, 0x55C4)? == [("location", place.clone())]
+    assert no_user(b"\xA9xyz", place, 0)
+    assert no_user(b"\xA9xyz", place, 0x15C7, "qt  ")
+    for name in [b"zzzA", b"zz 1"] { assert read_user(name, "invented")?.is_empty() }
+    // These change what ffprobe says.
+    for name in [b"manu", b"loci", b"trak"] { assert no_user(name, "invented") }
+    // Names with other characters were not tried.
+    for name in [b"zz-1", b"zz_A", b"zzz\x00", b"zzz\x80", b"\xFFzzz", b"z\xA9zz", b"zz/A", b"zz:A", b"zz@A", b"zz[A", b"zz`A", b"zz{A"] { assert no_user(name, "invented") }
+}

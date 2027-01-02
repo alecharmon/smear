@@ -315,8 +315,8 @@ priv fn line_of_track(m: mp4.Movie, i: u64, first: [u8], fragments: Option<Fragm
         l.codec = "${t.codec} (${k.profile})"
         // There are at most mp4.MOST packets, far below 2^32.
         l.mean = fraction(mp4.count(m, i) * t.timescale, long)
-        let steady: Option<Rate> = if uneven && steps.len() > 2 { steady_rate(steps, t.timescale) } else { .None }
-        l.usual = if steady is .Some(r) { r } else { usual_rate(steps, t.timescale)? }
+        let steady: Option<probe.Rate> = if uneven && steps.len() > 2 { probe.steady_rate(steps, t.timescale) } else { .None }
+        l.usual = if steady is .Some(r) { Rate { n: r.n, per: r.per } } else { usual_rate(steps, t.timescale)? }
         l.units = Rate { n: t.timescale }
         l.side = turn_of(m, t)?
         dress(mut l, move k, pixel)?

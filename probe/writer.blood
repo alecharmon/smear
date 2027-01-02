@@ -177,8 +177,8 @@ pub fn Writer.open(mut w: Writer, p: Part, side: str = "") {
             } else { w.out.push_str(">\n") }
         }
     }
-    // The mark in front of side data stands there even when nothing of it is wanted, if anything was opened or written in front of its list.
-    if (w.s.form == .Compact || w.s.form == .Csv) && build == .Side && w.levels[up - 1].count > 1 { w.out.push_byte(w.s.mark) }
+    // The mark in front of side data stands there even when nothing of it is wanted, if anything was opened or written in front of its list. CSV of 9.1 has marks only between values, and [[Writer.put]] writes those.
+    if !w.by_value && (w.s.form == .Compact || w.s.form == .Csv) && build == .Side && w.levels[up - 1].count > 1 { w.out.push_byte(w.s.mark) }
     w.levels[up].count += 1
     w.levels[up].index += 1
     w.levels.push(Level { part: .Some(p) })

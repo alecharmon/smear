@@ -91,6 +91,8 @@ pub struct Report {
     pub bare: bool = false
     /// A cover moves the start of the whole by a rounding.
     pub vague_start: bool = false
+    /// ffprobe warns about something in the header.
+    pub warned: bool = false
     /// Why the chapters cannot be told, if there are such.
     pub odd_chapters: str = ""
     /// Of all streams, in the order in which ffprobe reads them.
@@ -155,7 +157,7 @@ fn Stream.fields(s: Stream, index: u64, k: Look, layout: Layout) -> Vec<Field> f
     f.push(text("codec_type", match s.kind { .Video => "video", .Audio => "audio", .Text => "subtitle", .Data => "data" }))
     f.push(text("codec_tag_string", short_name(s.tag)))
     f.push(text("codec_tag", "0x${hex(std.bytes.load_u32_le(s.tag, 0).to_u64(), 4, false)}"))
-    if modern { f.push(text("mime_codec_string", s.mime_nine()?)) }
+    if modern { if s.mime_nine()? is .Some(x) { f.push(text("mime_codec_string", x)) } }
     if s.kind == .Video {
         let l = s.looks
         f.push(count("width", s.width))
@@ -183,6 +185,8 @@ fn Stream.fields(s: Stream, index: u64, k: Look, layout: Layout) -> Vec<Field> f
         f.push(word("chroma_location", place_word(l), l.place is .Some(_)))
         f.push(word("field_order", if s.whole { "progressive" } else { "unknown" }, s.whole))
         if !modern { f.push(count("refs", 1)) }
+        // For films with a picture for each eye. Empty for all that are read here.
+        if modern && s.codec == "hevc" { for key in ["view_ids_available", "view_pos_available"] { f.push(text(key, "")) } }
         if s.codec == "h264" && s.counted > 0 {
             f.push(text("is_avc", "true"))
             f.push(text("nal_length_size", "${s.counted}"))

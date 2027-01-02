@@ -1,0 +1,50 @@
+/// What phones write beside the tracks of an MP4 film. How ffprobe shows it was found by trying 6.1.1 and 9.1 on the films of `dropin/tools/android_media.py`.
+///
+/// Android's own writer (`MPEG4Writer.cpp` in the Android Open Source Project) puts the version of the system and the like into a box `meta` beside the tracks, as names with values, and where the
+/// film was taken into the user data.
+namespace probe
+
+/// The names that are read here have one of these words in them. What other systems write is left to ffprobe. This is the place to add one: put its word here, let its kind of file through where
+/// `read_movie` finds the box `meta`, and compare films of that kind with ffprobe.
+priv const SYSTEMS: [str; 1] = [".android."]
+
+fn is_phone_name(name: str) -> bool {
+    for x in SYSTEMS { if name.contains(x) { return true } }
+    false
+}
+
+/// The box begins with its handler at once, which says that the values have names in a list.
+fn check_phone(d: [u8], meta: mp4.Span) fails { mp4.Bad, Hand } {
+    let at = meta.at
+    let first = mp4.next_atom(d, mut at, meta.at + meta.len) catch { mp4.Bad { .. } => .None }
+    let .Some(h) = first else { fail hand("the input has the box 'meta'") }
+    if h.kind != mp4.tag("hdlr") || h.body.len < 12 || mp4.get32(d, h.body, 8)? != mp4.tag("mdta") { fail hand("the input has the box 'meta'") }
+}
+
+/// A number in floating point, the type 23 (QuickTime File Format, "Well-known types"). Larger ones and those that are no number do not come from a camera.
+fn float_text(form: u64, b: [u8]) -> Option<str> {
+    if form != 23 || b.len() != 4 { return .None }
+    let x = std.f32.from_bits(std.bytes.load_u32_be(b, 0)).to_f64()
+    if x > -1e9 && x < 1e9 { .Some(six(x)) } else { .None }
+}
+
+/// The place, as a length, a language and a text (ISO 6709). ffprobe shows it once more with the language behind the name.
+fn add_place(d: [u8], s: mp4.Span, mut out: Vec<(str, str)>) fails { mp4.Bad, Hand } {
+    // More than one language would be one text behind the other.
+    if s.len < 5 || mp4.get16(d, s, 0)? + 4 != s.len { fail hand("the input has metadata of an old form") }
+    let code = mp4.get16(d, s, 2)?
+    if code < 0x400 || code == 0x7FFF { fail hand("the input tells its language in an old way") }
+    let (text, language) = (clean(d[s.at + 4..s.at + s.len])?, language_of(code)?)
+    set(mut out, "location", text)
+    if language != "und" { set(mut out, "location-$language", text) }
+}
+
+/// Boxes in the user data of a movie that can change what ffprobe says. Makers of phones put boxes of their own beside them, and about those ffprobe says nothing. Found by giving 6.1.1 and 9.1 a box of
+/// every name of four letters, digits and spaces, with five kinds of content. The boxes that hold tracks and metadata are in the list too.
+priv const SAID: str = "aART ACLR adrm akID amve apID apvC av1C avcC catg cdsc chan chap chnl chpl clap clli cmov co64 CoLL colr cpil cprt ctts dac3 ddts dec3 desc dfLa dinf disk dmlp dOps dref dvc1 dvcC dvvC dvwC edts egid elst esds evcC fiel FIRM frma ftyp glbl gnre hdvd hfov HMMT hvcC hvcE iacb iinf iloc ilst ipco iprp iref ispe keys keyw kind ldes lhvC loci lvcC manu mdat mdcv mdhd mdia meta minf modl moof moov mvex mvhd name pcmC pcst pgap pssh purd rndr rtng SA3D SAND sbas schm sdtp sidx SmDm soaa soal soar soco sonm sosn srat st3d stbl stco stik stps stsc stsd stss stsz stts stz2 sv3d tenc tfdt tfhd tkhd tmcd traf trak trkn trun tven tves tvnn tvsh tvsn udta uuid vdep vexu vpcC vvcC wave wfex"
+
+/// Names with any other character were not tried, and their boxes are left to ffprobe.
+fn is_silent(kind: [u8]) -> bool {
+    for c in kind { if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 32) { return false } }
+    !SAID.split(" ").contains(std.text.from_utf8_lossy(kind))
+}

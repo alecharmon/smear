@@ -72,6 +72,24 @@ fn elf_constants(d: [u8]) -> [u8] {
     d[..0]
 }
 
+/// The same hint for a Windows build: the section with the constants.
+fn pe_constants(d: [u8]) -> [u8] {
+    if d.len() < 64 || !std.bytes.eq(d[..2], b"MZ") { return d[..0] }
+    let head = std.bytes.load_u32_le(d, 60).to_u64()
+    if head > d.len() - 24 || !std.bytes.eq(d[head..head + 4], b"PE\x00\x00") { return d[..0] }
+    let table = head + 24 + std.bytes.load_u16_le(d, head + 20).to_u64()
+    let count = std.bytes.load_u16_le(d, head + 6).to_u64()
+    if table > d.len() || count > (d.len() - table) / 40 { return d[..0] }
+    for i in 0..count {
+        let h = table + i * 40
+        if !std.bytes.eq(d[h..h + 8], b".rdata\x00\x00") { continue }
+        let size = std.bytes.load_u32_le(d, h + 16).to_u64()
+        let at = std.bytes.load_u32_le(d, h + 20).to_u64()
+        if at < d.len() && size <= d.len() - at { return d[at..at + size] }
+    }
+    d[..0]
+}
+
 fn layout_of(d: [u8]) -> Layout {
     if d.len() < 4 { return .Unknown }
     let elf = std.bytes.eq(d[..4], b"\x7FELF")
@@ -87,22 +105,34 @@ fn layout_of(d: [u8]) -> Layout {
     let marker = first_marker(d, b"stream_groups\x00")
     if marker == d.len() { return .Unknown }
     let lib = if mach { "libavformat.63.dylib" } else if pe { "avformat-63.dll" } else { "libavformat.so.63" }
-    // In a static build the option and section names usually lie together,
-    // after many megabytes of code. Try them first, then handle distant names.
-    let span: u64 = 1024 * 1024
-    if d.len() > 2 * span {
-        let near = d[marker.saturating_sub(span)..std.num.min(marker + span, d.len())]
+    let found = layout_near(d, marker, lib)
+    if found != .Unknown { return found }
+    if asks_entries(d) { .Selected } else { .Unknown }
+}
+
+/// In a static build the option and section names usually lie together,
+/// after many megabytes of code. Try them first, then handle distant names.
+priv fn layout_near(d: [u8], marker: u64, lib: str) -> Layout {
+    let near = around(d, marker)
+    if near.len() < d.len() {
         let found = nine_layout(near, lib)
         if found != .Unknown { return found }
     }
-    let found = nine_layout(d, lib)
-    if found != .Unknown { return found }
-    // Look for ffprobe-specific options and entries, not a version in the
-    // filename. This is only enough evidence for a few selected fields.
+    nine_layout(d, lib)
+}
+
+priv fn around(d: [u8], marker: u64) -> [u8] {
+    let span: u64 = 1024 * 1024
+    d[marker.saturating_sub(span)..std.num.min(marker + span, d.len())]
+}
+
+/// Look for ffprobe-specific options and entries, not a version in the
+/// filename. This is only enough evidence for a few selected fields.
+priv fn asks_entries(d: [u8]) -> bool {
     for name in ["show_entries\x00", "show_streams\x00", "show_program_version\x00", "codec_name\x00"] {
-        if first_marker(d, name) == d.len() { return .Unknown }
+        if first_marker(d, name) == d.len() { return false }
     }
-    .Selected
+    true
 }
 
 priv fn nine_layout(d: [u8], lib: str) -> Layout {
@@ -113,11 +143,26 @@ priv fn nine_layout(d: [u8], lib: str) -> Layout {
     let shared = first_marker(d, lib) < d.len()
     if first_marker(d, b"seek_preroll\x00") < d.len() &&
        ((shared && (first_marker(d, b"\x009.1\x00") < d.len() || first_marker(d, b"\x009.1.0\x00") < d.len())) ||
-        first_marker(d, b"FFmpeg version 9.1\x00") < d.len() || first_marker(d, b"FFmpeg version 9.1.0\x00") < d.len()) {
+        first_marker(d, b"FFmpeg version 9.1\x00") < d.len() || first_marker(d, b"FFmpeg version 9.1.0\x00") < d.len() ||
+        windows_9_1(d)) {
         return .NineOne
     }
     if (shared || first_marker(d, b"FFmpeg version 9.0.") < d.len()) && release_9_0(d) { return .Nine }
     .Unknown
+}
+
+/// The Windows builds of 9.1 that ffmpeg.org links to add their own name
+/// to the version. The source is that of the release.
+priv fn windows_9_1(d: [u8]) -> bool {
+    let word = b"FFmpeg version 9.1-"
+    let i = first_marker(d, word)
+    if i == d.len() { return false }
+    for name in ["full_build-www.gyan.dev\x00", "essentials_build-www.gyan.dev\x00"] {
+        let want: [u8] = name
+        let at = i + word.len()
+        if want.len() <= d.len() - at && std.bytes.eq(d[at..at + want.len()], want) { return true }
+    }
+    false
 }
 
 priv fn release_9_0(d: [u8]) -> bool {
@@ -144,21 +189,45 @@ fn own_program(b: [u8]) -> bool {
         std.bytes.find(b, 0, b.len(), "smear") < b.len()
 }
 
+/// Each of FFmpeg's libraries holds a text with its license, such as
+/// `libavformat license: GPL version 3 or later`. Smear contains none of
+/// them, so a program with this text is no copy of smear, whatever its
+/// size, and there is no need to search all of it for [[MARK]].
+fn has_libraries(d: [u8]) -> bool {
+    let word = b"GPL version "
+    let at: u64 = 0
+    while at < d.len() {
+        let i = at + first_marker(d[at..], word)
+        at = i + word.len()
+        // The number tells it from the words of this function in smear itself.
+        if at < d.len() && d[at] >= '1' && d[at] <= '9' && (std.bytes.ends_with(d[..i], b" license: ") || std.bytes.ends_with(d[..i], b" license: L")) { return true }
+    }
+    false
+}
+
 @derive(Copy, Eq)
 enum Lookup { ReadLayout, Execute }
 
 /// None means to skip a copy of Smear. A usable program can have an
 /// unknown layout, in which case it must answer the query itself.
 fn inspect(d: [u8], purpose: Lookup) -> Option<Layout> {
-    if purpose == .ReadLayout && d.len() > 2 * 1024 * 1024 {
-        let data = elf_constants(d)
-        if first_marker(data, b"stream_groups\x00") < data.len() && !own_program(data) {
-            let found = nine_layout(data, "libavformat.so.63")
+    let pe = std.bytes.starts_with(d, b"MZ")
+    let data = if d.len() <= 2 * 1024 * 1024 { d[..0] } else if pe { pe_constants(d) } else { elf_constants(d) }
+    let foreign = has_libraries(data)
+    if purpose == .ReadLayout {
+        let marker = first_marker(data, b"stream_groups\x00")
+        if marker < data.len() && (foreign || !own_program(data)) {
+            // A Windows build keeps the names of ffprobe together. Without this
+            // one it is older than 9.0, and the rest would be searched in vain.
+            let near = around(data, marker)
+            if pe && asks_entries(near) && first_marker(near, b"mime_codec_string\x00") == near.len() { return .Some(.Selected) }
+            let found = layout_near(data, marker, if pe { "avformat-63.dll" } else { "libavformat.so.63" })
             if found != .Unknown { return .Some(found) }
+            if asks_entries(data) { return .Some(.Selected) }
         }
     }
     // Before handing off, search the entire mapping for copies of Smear.
-    if own_program(d) { return .None }
+    if !foreign && own_program(d) { return .None }
     .Some(if purpose == .ReadLayout { layout_of(d) } else { .Unknown })
 }
 

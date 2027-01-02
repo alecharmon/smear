@@ -78,16 +78,18 @@ priv fn Ask.for_modern(a: Ask) fails { Hand } {
 }
 
 /// The MOV reader has already checked the sample description, the AVC
-/// configuration record or the AAC-LC AudioSpecificConfig.
-fn Stream.mime_nine(s: Stream) -> str fails { Hand } {
+/// configuration record or the AAC-LC AudioSpecificConfig. None is HEVC,
+/// for which these releases write no such entry.
+fn Stream.mime_nine(s: Stream) -> Option<str> fails { Hand } {
     let tag = short_name(s.tag)
     if s.kind == .Video && s.codec == "h264" && tag == "avc1" && s.avc_code != 0 {
-        return "avc1.${hex(s.avc_code, 6, false)}"
+        return .Some("avc1.${hex(s.avc_code, 6, false)}")
     }
     if s.kind == .Audio && s.codec == "aac" && tag == "mp4a" && s.profile == "LC" {
-        return "mp4a.40.2"
+        return .Some("mp4a.40.2")
     }
-    fail hand("this layout needs ordinary AVC or AAC-LC tracks")
+    if s.kind == .Video && s.codec == "hevc" { return .None }
+    fail hand("this layout needs ordinary AVC, HEVC or AAC-LC tracks")
 }
 
 fn Report.for_modern(r: Report, w: Wants, picked: Vec<u64>) fails { Hand } {
@@ -97,13 +99,15 @@ fn Report.for_modern(r: Report, w: Wants, picked: Vec<u64>) fails { Hand } {
     }
     let (sound, video) = (false, false)
     for s in r.streams {
-        if s.closed != "" || s.vague != "" || s.cover || !s.known.is_empty() || !s.sides.is_empty() {
+        if s.closed != "" || s.vague != "" || s.cover || !s.known.is_empty() {
             fail hand("this track needs the installed ffprobe")
         }
+        for (kind, _) in s.sides { if kind != "Display Matrix" { fail hand("this track needs the installed ffprobe") } }
         let _ = s.mime_nine()?
         if s.kind == .Video {
-            if video || s.looks.samples != "yuv420p" || s.looks.fields || !s.whole || s.uneven {
-                fail hand("this layout needs one progressive 4:2:0 track at a fixed rate")
+            let deep = s.codec == "hevc" && s.looks.samples == "yuv420p10le"
+            if video || (s.looks.samples != "yuv420p" && !deep) || s.looks.fields {
+                fail hand("this layout needs one progressive 4:2:0 track")
             }
             video = true
         } else {

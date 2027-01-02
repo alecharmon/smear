@@ -6,7 +6,9 @@ FFmpeg with libx264, libx265 and AAC encodes the streams. The headers are then w
 * a box `meta` in `moov` without version and flags, with a list of names and one of values (QuickTime File Format, "Metadata atoms and types"),
 * the place of recording as an atom of user data, `\\xa9xyz`,
 * pictures and sound at uneven times, and sound that begins behind the pictures,
-* a track header that turns the pictures.
+* a track header that turns the pictures,
+* a sample entry with spaces in place of a name and without the boxes `fiel` and `pasp`,
+* boxes in the user data that only a maker knows.
 
 Every value is invented. The films show how such boxes are read; they do not stand for what a given device writes. Compare both programs with
 
@@ -98,8 +100,15 @@ def usual(rate=30.0):
 def uneven(n, step, most, seed=1):
     """The distances between `n` pictures, each taken up to `most` units early or late; the errors do not add up."""
     r = random.Random(seed)
-    at = [0] + [k * step + r.randint(-most, most) for k in range(1, n + 1)]
+    at = [0] + [round(k * step) + r.randint(-most, most) for k in range(1, n + 1)]
     return [y - x for x, y in zip(at, at[1:])]
+
+
+def bare(track):
+    """The track with a sample entry as Android's own writer makes it, MPEG4Writer.cpp: 31 spaces behind an empty name, and only the settings behind it."""
+    e = track["entry"]
+    kept = b"".join(e[a - 8:b] for name, a, b in atoms(e, 86, len(e)) if name == b"hvcC")
+    return dict(track, entry=box(e[4:8], e[8:50], b"\0" + b" " * 31, e[82:86], kept))
 
 
 def runs(values):
@@ -160,6 +169,9 @@ def main(folder):
     write(folder / "fast.mp4", fast, size, 270, uneven(2 * n, 1500, 7), tail=usual(60.0) + place(), language=0x55C4)
     # Sound that begins 40 ms late, with packets that are told shorter now and then.
     write(folder / "late.mp4", hevc, size, 180, uneven(n, 3000, 20), sound=[1020 if k % 25 == 7 else 1024 for k in range(m)], pause=80, scale=2000, tail=usual())
+    # A clock that runs a little slow, and a box with an invented name.
+    write(folder / "slow_clock.mp4", [bare(hevc[0]), hevc[1]], size, 270, uneven(n, 3000.5, 16), pause=90, scale=3000,
+          tail=box(b"udta", box(b"\xa9xyz", struct.pack(">HH", len(PLACE), 0x15C7), PLACE.encode()), box(b"zzzA", b"invented")) + usual())
     write(folder / "untagged.mp4", h264, size, 90, uneven(n, 3000, 9))
     # Names of another maker and a value of a rare type are left to FFmpeg.
     write(folder / "other_maker.mp4", h264, size, 0, [3000] * n, tail=notes([("com.example.model", 1, b"none")]))

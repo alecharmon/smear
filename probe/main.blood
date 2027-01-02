@@ -95,21 +95,33 @@ priv fn answer(a: Ask, s: Setting, note: dropin.system.Note) -> i32 needs { std.
     let speech = if a.info { r.speech(a.banner)? } else { "" }
     // The decoder of ffprobe complains about some of these.
     if a.errors { for x in r.streams { if x.looks.samples.contains("444") { fail hand("the decoder may say something about 4:4:4") } } }
+    if a.warnings && r.warned { fail hand("there is a warning about the metadata of the input") }
     // Only the reader of streams says that, not the one that writes the description.
     if a.warnings { for x in r.streams { if x.closed != "" { fail hand("${x.closed}, and there may be a warning about it") } } }
     if a.warnings { for i in 0..r.streams.len() { if r.streams[i].kind == .Data { speech.push("Unsupported codec with id 98314 for input stream $i\n") } } }
     note.write(POURED)
     if s.say { std.sys.Stdio.eprintln("smear: done by smear") }
-    if speech != "" { std.sys.Stdio.write_err_bytes(speech) ?? () }
+    let windows = std.os.target() is .Windows
+    if speech != "" { if windows { std.sys.Stdio.write_err_bytes(windows_lines(speech)) ?? () } else { std.sys.Stdio.write_err_bytes(speech) ?? () } }
     let code: i32 = 0
     let w = Writer.new(a.style)
     let _ = r.write(mut w, a.wants, picked, a.look, { mut out =>
-        code = dropin.system.write_out(out.view_of())
+        code = if windows { dropin.system.write_out(windows_lines(out.view_of())) } else { dropin.system.write_out(out.view_of()) }
         out.clear()
         code == 0
     })
     // 32 is EPIPE.
     if code == 32 { 141 } else if code != 0 { 1 } else { 0 }
+}
+
+/// The same with the line ends of ffprobe on Windows. It writes to standard output and standard error as text, where the C library puts a carriage return before every line feed, also one within a value.
+fn windows_lines(d: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity(d.len() + d.len() / 8)
+    for c in d {
+        if c == 10 { out.push(13u8) }
+        out.push(c)
+    }
+    out
 }
 
 priv fn look(a: Ask, modern_input: bool = false) -> Report needs { std.sys.Fs } fails { Hand } {
@@ -148,5 +160,6 @@ priv fn look(a: Ask, modern_input: bool = false) -> Report needs { std.sys.Fs } 
 pub fn input_report(name: str, modern: bool) -> str needs { std.sys.Fs } fails { Hand } {
     let r = look(Ask { input: name.clone() }, modern)?
     if r.streams.is_empty() { fail hand("there are no streams to describe") }
+    if r.warned { fail hand("there is a warning about the metadata of the input") }
     r.speech(false, true)?
 }

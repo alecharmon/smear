@@ -29,10 +29,10 @@ Custom builds can use a different layout even when the version matches.
 - With no ffprobe available, supported queries use the 6.1 layout.
   `SMEAR_USE=ours` selects that layout and skips detection. Linux builds
   with `libavformat.so.60` and a 6.1 banner use it too.
-- For recognized 9.0.x and 9.1 executables (Linux ELF or 64-bit macOS
-  Mach-O), smear can write stream and format reports using the matching
-  layout, including JSON, and selected packet timing fields for one video
-  stream.
+- For recognized 9.0.x and 9.1 executables (Linux ELF, 64-bit macOS
+  Mach-O or the gyan.dev builds of 9.1 for Windows), smear can write
+  stream and format reports using the matching layout, including JSON, and
+  selected packet timing fields for one video stream.
 - Other builds with recognizable ffprobe options and stream groups can
   answer a limited set of `-show_entries` queries. Examples include
   `format=duration` and `stream=codec_name,width,height` with the default
@@ -42,10 +42,21 @@ Custom builds can use a different layout even when the version matches.
 
 Outside the 6.1 layout, use `-v error` or quieter and the default, CSV or
 JSON writer. Native support is limited to ordinary local MP4 and MOV files
-with at most one fixed-rate progressive 8-bit 4:2:0 H.264 track and one
-mono or stereo AAC-LC track, or one AAC-LC track in M4A. Chapters, side
-data, fragmented files and packet or frame counting require ffprobe.
-MP3 duration also goes to ffprobe because estimates differ by release.
+with at most one progressive 4:2:0 video track and one mono or stereo
+AAC-LC track, or one AAC-LC track in M4A. The video can be 8-bit H.264 or
+8- and 10-bit HEVC, turned by its track header, and at uneven times.
+Chapters, other side data, fragmented files and packet or frame counting
+require ffprobe. MP3 duration also goes to ffprobe because estimates
+differ by release.
+
+### Films from phones
+
+smear reads what Android writes beside the tracks: the version of the
+system, the capture rate and the place of recording. Boxes that only the
+maker of a phone knows are passed over, as in ffprobe. `r_frame_rate` of
+pictures at uneven times is native where one usual rate clearly fits.
+Names and values of other systems, `loci`, mastering data of HDR films and
+Dolby Vision go to ffprobe.
 
 Use `SMEAR_SAY=1` to see which program answered. Set `SMEAR_FFPROBE` to
 point to a specific ffprobe executable. [Routing options](dropin.md#check-the-route)
@@ -54,5 +65,6 @@ also apply to probing.
 To check your installation, run
 `python3 probe/tools/check_layout.py ./build/smear` or add
 `--reference /path/to/ffprobe`. The script generates temporary inputs
-with FFmpeg (libx264, AAC and libmp3lame), compares output byte for byte
-and checks the `SMEAR_SAY` marker for both native answers and handoffs.
+with FFmpeg (libx264, libx265, AAC and libmp3lame), compares output byte
+for byte and checks the `SMEAR_SAY` marker for both native answers and
+handoffs.
