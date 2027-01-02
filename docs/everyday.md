@@ -116,10 +116,17 @@ smear -i phone.mp4 -movflags use_metadata_tags -c copy archive.mp4
 Copies keep the rotation flag and the original frame times. As with FFmpeg,
 the output keeps the recording location and drops Android’s own tags.
 `-map_metadata -1` also removes the location, track names and languages.
-`-movflags use_metadata_tags` keeps every tag.
+`-movflags use_metadata_tags` keeps every tag. H.264 and HEVC encodes treat
+tags the same way:
+
+```sh
+smear -i phone.mp4 -vf fps=30,scale=720:-2 -c:v libx264 -crf 23 -c:a copy small.mp4
+smear -i phone.mp4 -vf fps=30 -map_metadata -1 -c:v libx264 -crf 23 -c:a copy shared.mp4
+```
 
 Clips with tags from other systems go to FFmpeg, and so do cuts of clips
-with both B-frames and uneven frame times. To generate test clips, run
+with both B-frames and uneven frame times. Encodes of clips with uneven frame
+times need the `fps` filter to run natively. To generate test clips, run
 `python3 dropin/tools/android_media.py FOLDER`.
 
 ## Convert audio

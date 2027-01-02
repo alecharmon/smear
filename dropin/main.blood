@@ -319,7 +319,7 @@ priv fn check_early(mut c: Command, format: str) fails { Hand } {
     let out = c.outputs[0]
     let copied = out.copies("v") && out.copies("a")
     let names = match format {
-        "mp4" | "mov" | "ipod" | "adts" => if copied || format == "adts" { "f c ss t to map vn an sn dn movflags map_metadata bsf metadata" } else { "f c ss t to map vn an sn dn ar ac b q filter threads qp preset pix_fmt movflags crf g bf profile level tag s" }
+        "mp4" | "mov" | "ipod" | "adts" => if copied || format == "adts" { "f c ss t to map vn an sn dn movflags map_metadata bsf metadata" } else { "f c ss t to map vn an sn dn ar ac b q filter threads qp preset pix_fmt movflags map_metadata crf g bf profile level tag s" }
         "webm" => if copied || c.inputs.len() > 1 { "f c map movflags" } else { "f c ss t to map an sn dn ar ac b q filter threads preset pix_fmt crf g profile level s" }
         "matroska" => "f c map movflags",
         "segment" => "f c segment_time"

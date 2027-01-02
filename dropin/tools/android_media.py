@@ -156,6 +156,7 @@ def main(folder):
         t[0]["scale"] = 90000
     n, m = len(h264[0]["packets"]), len(h264[1]["packets"])
     write(folder / "steady.mp4", h264, size, 0, [3000] * n, tail=place())
+    write(folder / "upright.mp4", h264, size, 90, [3000] * n, tail=place() + usual())
     write(folder / "turned.mp4", hevc, size, 90, uneven(n, 3000, 12), tail=place() + usual())
     write(folder / "fast.mp4", fast, size, 270, uneven(2 * n, 1500, 7), tail=usual(60.0) + place(), language=0x55C4)
     # Sound that begins 40 ms late, with packets that are told shorter now and then.

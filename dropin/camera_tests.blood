@@ -104,6 +104,45 @@ test "metadata of a rare or damaged form are left to ffmpeg" {
     assert camera_of(movie_with([])) is .None
 }
 
+test "a film that is encoded anew keeps the place, and what cannot come along is known from the headers" {
+    let place = place_box("+10.0000-020.0000/", 0x15C7)
+    let phone = movie_with([mp4.boxed("udta", place), notes_box(["com.android.version"], 1, b"10")])
+    phone.user = mp4.find_atom(phone.head, phone.moov, mp4.tag("udta")) ?? mp4.Span {}
+    provide { std.sys.Host } {
+        assert user_data_for(phone, Carry {}, "")? == place
+        assert user_data_for(phone, Carry { none: true }, "")?.is_empty()
+        // The place stands beside a name that is not known, and is of another form.
+        for (text, name) in [("+10.0000-020.0000/", "com.example.model"), ("+10.0000-020.0000+003.000/", "com.android.version")] {
+            let odd = movie_with([mp4.boxed("udta", place_box(text, 0x15C7)), notes_box([name.clone()], 1, b"x")])
+            odd.user = mp4.find_atom(odd.head, odd.moov, mp4.tag("udta")) ?? mp4.Span {}
+            for carry in [Carry {}, Carry { none: true }, Carry { every: true }] { assert (try user_data_for(odd, carry, "")) is .Err(_) }
+        }
+        // Without any metadata there is nothing that could be asked to come along.
+        let plain = movie_with([])
+        assert user_data_for(plain, Carry {}, "")? == Tags {}.for_movie()
+        assert (try user_data_for(plain, Carry { every: true }, "")) is .Err(_)
+    }
+}
+
+test "the names and languages of tracks" {
+    let m = mp4.Movie.made([mp4.NewTrack { handler: mp4.VIDEO, timescale: 90000, language: 0x15C7 }, mp4.NewTrack { handler: mp4.AUDIO, timescale: 48000 }])
+    assert name_of_track(m, 0).name.is_empty() && name_of_track(m, 0).language == 0x15C7
+    for format in ["mp4", "mov"] {
+        // As it is in both kinds of file, with one letter, and without a name.
+        for (name, video, sound) in [("VideoHandle", "VideoHandle", "VideoHandle"), ("x", "x", "x"), ("", "VideoHandler", "SoundHandler")] {
+            let letters: [u8] = name
+            for i in 0..2u64 {
+                name_track(mut m, i, TrackName { name: letters.to_vec(), language: 0x7FFF }, format)
+                let back = name_of_track(m, i)
+                assert std.bytes.eq(back.name, if i == 0 { video } else { sound })
+                assert back.language == (if format == "mov" { 0x7FFF } else { 0x55C4 })
+            }
+        }
+    }
+    name_track(mut m, 0, TrackName { language: 0x15C7 }, "mov")
+    assert m.tracks[0].language == 0x15C7
+}
+
 priv fn carry_by(words: Vec<str>) -> Carry fails { Hand } {
     let c = Command.read(words)?
     Carry.take(mut c.outputs[0])?

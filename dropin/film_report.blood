@@ -14,6 +14,8 @@ struct FilmReport {
     rate: Rate
     /// No goal with a selected audio stream means a packet copy.
     sound: Option<Goal> = .None
+    /// The metadata of the input do not come along.
+    bare: bool = false
 }
 
 priv fn FilmReport.video(r: FilmReport, seen: Looks, from: Line, overlay: bool) -> Line fails { Hand } {
@@ -69,6 +71,14 @@ fn FilmReport.speech(r: FilmReport, c: Command, f: Film, size: u64, picks: Vec<S
             output.lines.push(move line)
         } else { output.lines.push(audio.clone()) }
         if last == "" { map.push(mapping) } else { last.push("  Stream $mapping\n") }
+    }
+    if r.bare {
+        output.tags = [x.clone() for x in output.tags if x.0 == "encoder"]
+        for i in 0..output.lines.len() {
+            let own: Vec<(str, str)> = [x.clone() for x in output.lines[i].tags if x.0 == "encoder"]
+            output.lines[i].language = ""
+            output.lines[i].tags = move own
+        }
     }
     let inputs: Vec<Page> = [move input]
     if logo is .Some(p) { inputs.push(p.clone()) }

@@ -548,7 +548,7 @@ pub fn add_words(mut m: mp4.Movie, mut inputs: Vec<mp4.Input>, move copied: Vec<
 }
 
 /// Copies from one MP4 or MOV file into another.
-pub fn copy_movie(mut c: Command, format: str, place: str, p: Pulse, named: bool, carry: Carry = Carry {}) -> Told needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, mp4.Blocks, net.Web } fails { Hand } {
+pub fn copy_movie(mut c: Command, format: str, place: str, p: Pulse, named: bool, carry: Carry = Carry {}) -> Told needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, mp4.Blocks, net.Web } fails { Hand } {
     let s = Span.take(mut c.inputs[0], mut c.outputs[0])?
     let (m, input) = open_movie(c.inputs[0].name)?
     let picks = choose_with(mut c.outputs[0], [[kind_of(t) for t in m.tracks]], false)?

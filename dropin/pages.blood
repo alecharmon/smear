@@ -384,7 +384,7 @@ pub fn page_of_movie(name: str, m: mp4.Movie, size: u64, fragments: Option<Fragm
 }
 
 /// The same for a job that decodes the pictures. What such a page says about fields holds [[ORDER]] in place of their order.
-pub fn page_of_film(name: str, m: mp4.Movie, size: u64) -> Page needs { std.sys.Fs } fails { Hand } { page_with(name, m, size, .None, false, false, .None, false)? }
+pub fn page_of_film(name: str, m: mp4.Movie, size: u64) -> Page needs { std.sys.Fs } fails { Hand } { page_with(name, m, size, .None, false, false, camera_of(m), false)? }
 
 priv fn page_with(name: str, m: mp4.Movie, size: u64, fragments: Option<Fragments>, to_webm: bool, copying: bool, camera: Option<Camera>, uneven: bool) -> Page needs { std.sys.Fs } fails { Hand } {
     let p = Page { format: "mov,mp4,m4a,3gp,3g2,mj2", name: name.clone() }

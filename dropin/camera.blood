@@ -132,12 +132,15 @@ priv fn Camera.add_note(mut c: Camera, key: str, form: u64, b: [u8]) fails { Han
     c.said.push((key.clone(), plain_text(b)?))
 }
 
-/// User data with every name that ffmpeg shows, in the form with a list of names, and the place beside them. ffmpeg counts the kinds of file that the input names among them.
-priv fn Camera.for_all(c: Camera, path: str) -> Vec<u8> needs { std.sys.Fs } fails { Hand } {
-    let d = front_of(path, 256)?.view_of().to_vec()
-    let n = if d.len() < 16 { 0 } else { std.bytes.load_u32_be(d, 0).to_u64() }
-    if n > d.len() || n < 16 || !std.bytes.eq(d[4..8], b"ftyp") { fail hand("the input does not say of which kind it is") }
-    let all: Vec<(str, str)> = [("major_brand", std.text.from_utf8_lossy(d[8..12])), ("minor_version", "${std.bytes.load_u32_be(d, 12)}"), ("compatible_brands", std.text.from_utf8_lossy(d[16..n]))]
+/// User data with every name that ffmpeg shows, in the form with a list of names, and the place beside them. Up to 9.0 ffmpeg counts the kinds of file that the input names among them, and 9.1 does not.
+priv fn Camera.for_all(c: Camera, path: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs } fails { Hand } {
+    let all: Vec<(str, str)> = []
+    if installed_timing() != .Nearest {
+        let d = front_of(path, 256)?.view_of().to_vec()
+        let n = if d.len() < 16 { 0 } else { std.bytes.load_u32_be(d, 0).to_u64() }
+        if n > d.len() || n < 16 || !std.bytes.eq(d[4..8], b"ftyp") { fail hand("the input does not say of which kind it is") }
+        all = [("major_brand", std.text.from_utf8_lossy(d[8..12])), ("minor_version", "${std.bytes.load_u32_be(d, 12)}"), ("compatible_brands", std.text.from_utf8_lossy(d[16..n]))]
+    }
     all.append_cloned(c.said)
     let (keys, list) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
     keys.push_u32_be(0)
@@ -191,7 +194,7 @@ fn Carry.take(mut out: Part) -> Carry fails { Hand } {
 fn Carry.is_plain(c: Carry) fails { Hand } { if c.none || c.every { fail hand("the metadata are asked for in a way that this job does not know") } }
 
 /// Puts the metadata of a movie into the form that the new file has. What is not from a camera goes through [[check_user_data]].
-fn carry_over(mut m: mp4.Movie, camera: Option<Camera>, carry: Carry, format: str, path: str) needs { std.sys.Fs } fails { Hand } {
+fn carry_over(mut m: mp4.Movie, camera: Option<Camera>, carry: Carry, format: str, path: str) needs { std.sys.Env, std.sys.Fs } fails { Hand } {
     if camera is .None { check_user_data(mut m, format)? }
     if carry.none {
         forget(mut m, format)
@@ -204,25 +207,57 @@ fn carry_over(mut m: mp4.Movie, camera: Option<Camera>, carry: Carry, format: st
     m.head.push_bytes(new)
 }
 
+/// The user data of a film that is encoded anew. The place and titles come along; a film with anything else is left to ffmpeg, which is known here from the headers alone.
+fn user_data_for(m: mp4.Movie, carry: Carry, path: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs } fails { Hand } {
+    let tags = tags_of_movie(m)
+    if tags.cover { fail hand("the input has a cover") }
+    let camera = camera_of(m)
+    if camera is .None && (tags.odd != "" || carry.every) { fail hand(if carry.every { "-movflags use_metadata_tags for this input" } else { "the input has ${tags.odd}" }) }
+    if carry.none { return [] }
+    let .Some(c) = camera else { return tags.for_movie() }
+    if carry.every { c.for_all(path)? } else { c.place.clone() }
+}
+
+/// What a track is called and its language. Without a name ffmpeg writes one of its own.
+struct TrackName { name: Vec<u8> = [], language: u64 = 0x55C4 }
+
+fn name_of_track(m: mp4.Movie, track: u64) -> TrackName {
+    let t = m.tracks[track]
+    let h = m.head.view_range(t.handler_box.at, t.handler_box.at + t.handler_box.len)
+    if h.len() <= 24 { return TrackName { language: t.language } }
+    let name = h[24..]
+    // QuickTime writes the length in front.
+    if name[0].to_u64() == name.len() - 1 { name = name[1..] }
+    TrackName { name: name[..std.bytes.find_byte(name, 0, name.len(), 0)].to_vec(), language: t.language }
+}
+
+fn name_track(mut m: mp4.Movie, track: u64, n: TrackName, format: str) {
+    let mov = format == "mov"
+    let video = m.tracks[track].handler == mp4.VIDEO
+    // No language is the word `und` in MP4 and a number of its own in QuickTime.
+    m.tracks[track].language = if n.language != 0x55C4 && n.language != 0x7FFF { n.language } else if mov { 0x7FFF } else { 0x55C4 }
+    let usual: [u8] = if video { "VideoHandler" } else { "SoundHandler" }
+    let name: [u8] = if n.name.is_empty() { usual } else { n.name }
+    let h = std.bytes.Bytes.new()
+    h.push_u32_be(0)
+    // QuickTime writes the length of a name in front of it, ISO files a zero behind it.
+    if mov { h.push_str("mhlr") } else { h.push_u32_be(0) }
+    h.push_str(if video { "vide" } else { "soun" })
+    h.push_bytes([0u8; 12])
+    if mov { h.push_byte(name.len().to_u8()) }
+    h.push_bytes(name)
+    if !mov { h.push_byte(0) }
+    m.tracks[track].handler_box = mp4.Span { at: m.head.len(), len: h.len() }
+    m.head.push_bytes(h.view_of())
+}
+
 /// Takes away everything that the input tells beside its streams: titles, the languages and names of the tracks, and the name of the program that made the pictures.
 priv fn forget(mut m: mp4.Movie, format: str) {
     m.user = mp4.Span {}
-    let mov = format == "mov"
+    for i in 0..m.tracks.len() {
+        if m.tracks[i].handler == mp4.VIDEO || m.tracks[i].handler == mp4.AUDIO { name_track(mut m, i, TrackName {}, format) } else { m.tracks[i].language = if format == "mov" { 0x7FFF } else { 0x55C4 } }
+    }
     for t in mut m.tracks {
-        t.language = if mov { 0x7FFF } else { 0x55C4 }
-        if t.handler != mp4.VIDEO && t.handler != mp4.AUDIO { continue }
-        let name = if t.handler == mp4.VIDEO { "VideoHandler" } else { "SoundHandler" }
-        let h = std.bytes.Bytes.new()
-        h.push_u32_be(0)
-        // QuickTime writes the length of a name in front of it, ISO files a zero behind it.
-        if mov { h.push_str("mhlr") } else { h.push_u32_be(0) }
-        h.push_str(if t.handler == mp4.VIDEO { "vide" } else { "soun" })
-        h.push_bytes([0u8; 12])
-        if mov { h.push_byte(name.len().to_u8()) }
-        h.push_str(name)
-        if !mov { h.push_byte(0) }
-        t.handler_box = mp4.Span { at: m.head.len(), len: h.len() }
-        m.head.push_bytes(h.view_of())
         if t.handler != mp4.VIDEO || t.entries.len < 16 + 74 { continue }
         // One sample entry, in which 32 bytes hold a name: ISO/IEC 14496-12, 12.1.3.
         let e = m.head.view_range(t.entries.at, t.entries.at + t.entries.len).to_vec()
