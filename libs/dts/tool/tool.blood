@@ -1,0 +1,80 @@
+namespace dts.tool
+
+const USAGE: str = """
+    bbdts decode IN.dts|IN.mkv|IN.mp4 [--channels 2] -o OUT.wav
+
+    Decodes the DTS sound of a raw stream, or the first DTS track of a Matroska or MP4 file, and prints one line of JSON.
+
+      -o FILE          the WAV to write
+      --channels 2     mix down to stereo; without it the channels stay as they are
+      --format KIND    s16 (default), s24 or f32
+      --extensions     also decode XCH, XXCH, X96 and lossless streams without a core; tried only with made-up streams
+      --threads N      threads (default and maximum: the number of processors); the output does not depend on it
+    """
+
+priv fn whole_number(flag: str, v: str, lo: u64, hi: u64) -> u64 fails { dts.Bad } {
+    let n = std.num.parse_u64(v) catch { _ => fail dts.Bad { why: "$flag needs a whole number, not '$v'" } }
+    if n < lo || n > hi { fail dts.Bad { why: "$flag must be from $lo to $hi" } }
+    n
+}
+
+priv fn read_flags(a: Vec<str>, width: u64) -> dts.Asked fails { dts.Bad } {
+    let q = dts.Asked { input: "", output: "", kind: .S16, threads: width, stereo: false, extensions: false, cut: .None }
+    let i: u64 = 1
+    while i < a.len() {
+        let f = a[i].clone()
+        i += 1
+        if !f.starts_with("-") {
+            if !q.input.is_empty() { fail dts.Bad { why: "more than one input: '${q.input}' and '$f'" } }
+            q.input = move f
+            continue
+        }
+        if f == "--extensions" {
+            q.extensions = true
+            continue
+        }
+        if i >= a.len() { fail dts.Bad { why: "$f needs a value, or is not an option" } }
+        let v = a[i].clone()
+        i += 1
+        if f == "-o" {
+            q.output = move v
+        } else if f == "--format" {
+            q.kind = if v == "s16" { .S16 } else if v == "s24" { .S24 } else if v == "f32" { .F32 } else { fail dts.Bad { why: "--format is s16, s24 or f32" } }
+        } else if f == "--threads" {
+            q.threads = std.num.min(whole_number(f, v, 1, 4096)?, width)
+        } else if f == "--channels" {
+            let _ = whole_number(f, v, 2, 2)?
+            q.stereo = true
+        } else if f == "--cut" {
+            // For measurements: time steps of 32 samples in a block.
+            q.cut = .Some(whole_number(f, v, 1, 1000000000000)?)
+        } else {
+            fail dts.Bad { why: "unknown option $f" }
+        }
+    }
+    if q.input.is_empty() { fail dts.Bad { why: "no input" } }
+    if q.output.is_empty() { fail dts.Bad { why: "no output; it is given with -o" } }
+    q
+}
+
+/// Runs one command with up to `width` threads; the answer is the exit status.
+pub fn run(a: Vec<str>, width: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if a.is_empty() || a[0] != "decode" {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    try {
+        let line = dts.decode(read_flags(a, width)?)?
+        std.sys.Stdio.write_out(line)?
+        0
+    } catch {
+        dts.Bad { why } => {
+            std.sys.Stdio.eprintln("bbdts: $why")
+            1
+        }
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("bbdts: cannot read or write $path")
+            1
+        }
+    }
+}

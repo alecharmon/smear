@@ -1,0 +1,8 @@
+/// Shared command logic of `bbdts`, separate from the library so projects that fetch `dts` do not need `.Stdio`.
+Package {
+    name: "dts.tool"
+    deps: [
+        Dep { name: "dts", caps: [.Fs, .Scheduler] }
+    ]
+    caps: [.Fs, .Stdio, .Scheduler]
+}

@@ -1,0 +1,9 @@
+/// Shared command logic of `bbac3`, separate from the library so projects that fetch `ac3` do not need `.Stdio` or `loud`.
+Package {
+    name: "ac3.tool"
+    deps: [
+        Dep { name: "ac3", caps: [.Fs, .Scheduler] }
+        Dep { name: "loud", caps: [.Fs, .Scheduler] }
+    ]
+    caps: [.Fs, .Stdio, .Scheduler]
+}

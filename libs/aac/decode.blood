@@ -124,6 +124,19 @@ pub fn read_track(m: mp4.Movie, track: u64) -> Song fails { Refused, mp4.Bad } {
     read_index(m, track, false)?
 }
 
+/// Reads the first audio track for WAV decoding, allowing 5.1 surround.
+pub fn read_song_wav(m: mp4.Movie) -> Song fails { Refused, mp4.Bad } {
+    let track: u64 = 0
+    while track < m.tracks.len() && m.tracks[track].handler != mp4.AUDIO { track += 1 }
+    if track == m.tracks.len() { fail Refused { why: "there is no sound in the file" } }
+    read_track_wav(m, track)?
+}
+
+/// The same for a track that the caller chose.
+pub fn read_track_wav(m: mp4.Movie, track: u64) -> Song fails { Refused, mp4.Bad } {
+    read_index(m, track, true)?
+}
+
 /// Only the WAV decoder can use a 5.1 index. The encoder and other callers still get at most two channels.
 fn read_index(m: mp4.Movie, track: u64, wav: bool) -> Song fails { Refused, mp4.Bad } {
     if track >= m.tracks.len() || m.tracks[track].handler != mp4.AUDIO { fail Refused { why: "there is no such sound track" } }

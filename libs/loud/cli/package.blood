@@ -1,0 +1,9 @@
+/// The command `bbloud`.
+Package {
+    name: "loud.cli"
+    entry: "loud.cli.main"
+    deps: [
+        Dep { name: "loud", caps: [.Fs, .Scheduler] }
+    ]
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+}

@@ -1,0 +1,177 @@
+namespace ac3.tool
+
+const USAGE: str = """
+    bbac3 decode IN.ac3|IN.eac3|IN.mp4|IN.mkv -o OUT.wav
+
+    decode writes the first AC-3 or E-AC-3 sound of a file as WAV and prints one line of JSON.
+
+      -o FILE          the WAV to write
+      --channels N     1, 2 or 6 for a mix, or all (default): every channel of the stream, in the order of WAV
+      --mix KIND       how several channels become two: loro (default), ltrt for matrix decoders, or auto for what the stream asks for
+      --drc KIND       the gain words for a smaller dynamic range: on (default), off, or heavy for the stronger ones
+      --dialogue N     brings dialogue to N dB below full scale, 1 to 31; without it the level is as in the stream
+      --format KIND    s16 (default), s24 or f32
+      --threads N      threads (default and maximum: the number of processors); the output does not depend on it
+    """
+
+priv struct Asked { input: str, output: str, form: ac3.Form, threads: u64, wish: ac3.Wish }
+
+priv fn whole_number(name: str, v: str, lo: u64, hi: u64) -> u64 fails { ac3.Bad } {
+    let n = std.num.parse_u64(v) catch { _ => fail ac3.Bad { why: "$name needs a whole number, not '$v'" } }
+    if n < lo || n > hi { fail ac3.Bad { why: "$name must be from $lo to $hi" } }
+    n
+}
+
+priv fn read_flags(a: Vec<str>, width: u64) -> Asked fails { ac3.Bad } {
+    let q = Asked { input: "", output: "", form: .S16, threads: width, wish: ac3.Wish {} }
+    let i: u64 = 1
+    while i < a.len() {
+        let f = a[i].clone()
+        i += 1
+        if !f.starts_with("-") {
+            if !q.input.is_empty() { fail ac3.Bad { why: "more than one input: '${q.input}' and '$f'" } }
+            q.input = move f
+            continue
+        }
+        if i >= a.len() { fail ac3.Bad { why: "$f needs a value, or is not an option" } }
+        let v = a[i].clone()
+        i += 1
+        if f == "-o" {
+            q.output = move v
+        } else if f == "--format" {
+            q.form = if v == "s16" { .S16 } else if v == "s24" { .S24 } else if v == "f32" { .F32 } else { fail ac3.Bad { why: "--format is s16, s24 or f32" } }
+        } else if f == "--channels" {
+            q.wish.channels = if v == "all" { 0 } else { whole_number(f, v, 1, 6)? }
+            if q.wish.channels > 2 && q.wish.channels < 6 { fail ac3.Bad { why: "--channels is 1, 2, 6 or all" } }
+        } else if f == "--mix" {
+            q.wish.fold = if v == "loro" { .Plain } else if v == "ltrt" { .Matrix } else if v == "auto" { .Asked } else { fail ac3.Bad { why: "--mix is loro, ltrt or auto" } }
+        } else if f == "--drc" {
+            q.wish.range = if v == "on" { .Line } else if v == "off" { .Off } else if v == "heavy" { .Heavy } else { fail ac3.Bad { why: "--drc is on, off or heavy" } }
+        } else if f == "--dialogue" {
+            q.wish.dialogue = whole_number(f, v, 1, 31)?
+        } else if f == "--threads" {
+            q.threads = std.num.min(whole_number(f, v, 1, 4096)?, width)
+        } else {
+            fail ac3.Bad { why: "unknown option $f" }
+        }
+    }
+    if q.input.is_empty() { fail ac3.Bad { why: "no input" } }
+    if q.output.is_empty() { fail ac3.Bad { why: "no output; it is given with -o" } }
+    q
+}
+
+/// Whether it is a file and not, say, /dev/null.
+priv fn is_plain(a: str) -> bool needs { std.sys.Fs } {
+    let x = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) catch { _ => return false }
+    x.kind == .File
+}
+
+priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let x = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) catch { _ => return false }
+    let y = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b)) catch { _ => return false }
+    x.inode == y.inode && x.dev == y.dev
+}
+
+/// The fmt chunk: the long form when there are more than two channels, because only that one names the speakers.
+priv fn format_chunk(to: ac3.Layout, rate: u64, form: ac3.Form) -> Vec<u8> {
+    let outs = to.speakers.len()
+    let frame = outs * form.bytes()
+    let long = outs > 2
+    let kind: u16 = if form == .F32 { 3 } else { 1 }
+    let out: Vec<u8> = []
+    out.push_u16_le(if long { 0xFFFE } else { kind })
+    out.push_u16_le(outs.to_u16())
+    out.push_u32_le(rate.to_u32())
+    out.push_u32_le((rate * frame).to_u32())
+    out.push_u16_le(frame.to_u16())
+    out.push_u16_le((form.bytes() * 8).to_u16())
+    if long {
+        out.push_u16_le(22)
+        out.push_u16_le((form.bytes() * 8).to_u16())
+        out.push_u32_le(to.mask)
+        out.push_u16_le(kind)
+        out.push_bytes(b"\x00\x00\x00\x00\x10\x00\x80\x00\x00\xAA\x00\x38\x9B\x71")
+    }
+    out
+}
+
+priv fn work(q: Asked) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, ac3.Bad } {
+    if same_file(q.input, q.output) { fail ac3.Bad { why: "the input and -o are the same file" } }
+    let input = std.sys.Fs.open(q.input, .Read)?
+    defer std.sys.Fs.close_quiet(move input)
+    let s = ac3.read_source(input)?
+    let k = ac3.Keys.new()
+    let facts = ac3.look(s, input, k)?
+    let kind = if s.extended { "eac3" } else { "ac3" }
+    let rate = s.rate
+    let j = ac3.Job.new(move s, q.wish, ac3.layout_for(q.wish, facts.speakers), q.form)
+    let outs = j.to.speakers.len()
+    let wav = loud.Wav { f: loud.Format { kind: if q.form == .S16 { .S16 } else if q.form == .S24 { .S24 } else { .F32 }, channels: outs, rate, mask: j.to.mask }, data_at: 0, frames: j.total, fmt: format_chunk(j.to, rate, q.form), extras: [] }
+    let (head, tail) = loud.new_header(wav, [])
+    j.out_at = head.len()
+    // Only now, so that an input that cannot be read costs no output that is there already.
+    let output = std.sys.Fs.open(q.output, .ReadWriteCreateTrunc)?
+    let workers: Vec<ac3.Worker> = []
+    for _ in 0..std.num.min(q.threads, j.source.units.len() / 64 + 1) { workers.push(ac3.Worker.new(outs)) }
+    let why: Option<str> = .None
+    try {
+        std.sys.Fs.write_all(output, head)?
+        j.run(k, input, output, mut workers)?
+        if tail.len() > 0 { let _ = std.sys.Fs.write_at(output, head.len() + j.total * outs * q.form.bytes(), tail)? }
+    } catch {
+        ac3.Bad { why: x } => { why = .Some(x) }
+        std.sys.IoError { .. } => { why = .Some("cannot write ${q.output}") }
+    }
+    std.sys.Fs.close_quiet(move output)
+    if why is .Some(x) {
+        if is_plain(q.output) { std.sys.Fs.remove(q.output) ?? () }
+        fail ac3.Bad { why: x }
+    }
+    let bad: u64 = 0
+    let first = std.u64.MAX
+    let reason: str = ""
+    let tools: u32 = 0
+    for w in workers {
+        bad += w.bad
+        tools |= w.voice.tools
+        if w.first_bad < first {
+            first = w.first_bad
+            reason = w.why.clone()
+        }
+    }
+    if bad > 0 { std.sys.Stdio.eprintln("bbac3: $bad of ${j.source.units.len()} frames are silent because they cannot be decoded; the first is number $first: $reason") }
+    if facts.objects > 0 { std.sys.Stdio.eprintln("bbac3: the stream has ${facts.objects} sound objects (Dolby Atmos); the ordinary channels are decoded and the objects left out") }
+    if j.source.others > 0 { std.sys.Stdio.eprintln("bbac3: the stream has ${j.source.others} more programmes; the first is decoded") }
+    if tools & 8192 != 0 { std.sys.Stdio.eprintln("bbac3: the stream asks for transient pre-noise processing, which is not done") }
+    let used: str = ""
+    for i in 0..ac3.TOOLS.len() {
+        if tools & (1u32 << i.to_u32()) != 0 {
+            if !used.is_empty() { used.push(",") }
+            used.push("\"${ac3.TOOLS[i]}\"")
+        }
+    }
+    let h = facts.head
+    let c = j.source
+    std.sys.Stdio.write_out("{\"codec\":\"$kind\",\"container\":\"${c.kind}\",\"rate\":$rate,\"stream\":\"${ac3.Layout.of(facts.speakers).names()}\",\"channels\":\"${j.to.names()}\",\"samples\":${j.total},\"frames\":${c.units.len()},\"bad_frames\":${bad - std.num.min(bad, c.empty)},\"empty_packets\":${c.empty},\"junk_bytes\":${c.junk},\"dialogue_db\":-${h.dialogue},\"wished_mix\":\"${if h.wish == 1 { "ltrt" } else if h.wish == 2 { "loro" } else { "none" }}\",\"objects\":${facts.objects},\"tools\":[$used]}\n")?
+}
+
+/// Runs one command with up to `width` threads; the answer is the exit status.
+pub fn run(a: Vec<str>, width: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if a.is_empty() || a[0] != "decode" {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    try {
+        work(read_flags(a, width)?)?
+        0
+    } catch {
+        ac3.Bad { why } => {
+            std.sys.Stdio.eprintln("bbac3: $why")
+            1
+        }
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("bbac3: cannot read or write $path")
+            1
+        }
+    }
+}

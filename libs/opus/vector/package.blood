@@ -1,0 +1,9 @@
+/// Official Opus test vector decoder.
+Package {
+    name: "opus.vector"
+    entry: "opus.vector.main"
+    deps: [
+        Dep { name: "opus", caps: [.Fs, .Scheduler] }
+    ]
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+}

@@ -39,12 +39,17 @@ pub struct Mixer {
     priv red: Vec<u8>, priv green: Vec<u8>, priv blue: Vec<u8>
 }
 
+/// The conversion rounds as FFmpeg does on x86-64. `Mixer.round_as_arm` changes that.
+// FORK PATCH: #8. A fetched package may not ask which processor it runs on, so the caller says it.
 pub fn Mixer.new(w: u64) -> Mixer {
     let n = w + 32
-    let rounding = if std.os.host_cpu() is .Aarch64 { if w % 16 == 0 { Rounding.Half } else { Rounding.Table } } else { Rounding.Whole }
-    Mixer { rounding, r: Vec.filled(n, 0), g: Vec.filled(n, 0), b: Vec.filled(n, 0), luma: Vec.filled(n, 0),
+    Mixer { rounding: Rounding.Whole, r: Vec.filled(n, 0), g: Vec.filled(n, 0), b: Vec.filled(n, 0), luma: Vec.filled(n, 0),
             red: Vec.filled(n, 0), green: Vec.filled(n, 0), blue: Vec.filled(n, 0) }
 }
+
+/// Rounds as FFmpeg does on 64-bit ARM, for pictures of width `w`. A program that wants the same bytes as FFmpeg
+/// there calls this when `std.os.host_cpu()` says so.
+pub fn Mixer.round_as_arm(mut m: Mixer, w: u64) { m.rounding = if w % 16 == 0 { Rounding.Half } else { Rounding.Table } }
 
 /// The table path measures chroma in luma steps. The packed paths
 /// round coefficients to 13 fractional bits before multiplication.

@@ -1,0 +1,10 @@
+/// Shared command logic of `bbopus`, separate from the library so projects that fetch `opus` do not need `.Stdio`, `.Env` or `mp3`.
+Package {
+    name: "opus.tool"
+    deps: [
+        Dep { name: "opus", caps: [.Fs, .Scheduler] }
+        Dep { name: "loud", caps: [.Fs, .Scheduler] }
+        Dep { name: "mp3", caps: [.Fs, .Scheduler] }
+    ]
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+}

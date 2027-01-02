@@ -1,0 +1,93 @@
+namespace flac
+
+/// What to do. `span` can only be changed by tests; it says how a file is cut for the threads, and must not change anything.
+pub struct Asked { encode: bool, input: str, output: str, level: u64 = 5, md5: bool = true, threads: u64, span: u64 = SPAN }
+
+/// Whether it is a file and not, say, /dev/null.
+priv fn is_plain(a: str) -> bool needs { std.sys.Fs } {
+    let x = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) catch { _ => return false }
+    x.kind == .File
+}
+
+priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let x = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) catch { _ => return false }
+    let y = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b)) catch { _ => return false }
+    x.inode == y.inode && x.dev == y.dev
+}
+
+/// Closes the output, and removes it when the work on it has failed.
+priv fn finish(path: str, move output: std.os.Fd, move done: Result<u64, Bad>) -> u64 needs { std.sys.Fs } fails { Bad } {
+    let r = move done
+    std.sys.Fs.close(move output) catch { std.sys.IoError { .. } => r = .Err(Bad { why: "cannot write $path" }) }
+    if r.is_err() && is_plain(path) { std.sys.Fs.remove(path) ?? () }
+    r?
+}
+
+priv fn encode(q: Asked, input: std.os.Fd, mut lost: Vec<str>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+    let extra = Extra { tags: [], lost: [] }
+    let w = read_wav(input, mut extra)?
+    if w.f.mask != usual_mask(w.f.channels) {
+        let hex = std.bytes.Bytes.new()
+        hex.push_hex(w.f.mask.to_u64(), 4, .Lower)
+        extra.tags.push(Tag { name: "WAVEFORMATEXTENSIBLE_CHANNEL_MASK", text: "0x${std.text.from_utf8_lossy(hex.view_of())}" })
+    }
+    // Opened only now: an input that is no sound must not cost an output that is there already.
+    let output = std.sys.Fs.open(q.output, .ReadWriteCreateTrunc)?
+    let done: Result<u64, Bad> = try { .Ok(pack(input, w, extra.tags, output, effort(q.level), q.md5, q.threads)?) } catch { Bad { why } => .Err(Bad { why }) }
+    let _ = finish(q.output, move output, move done)?
+    lost.append_move(move extra.lost)
+}
+
+priv fn decode(q: Asked, input: std.os.Fd, mut lost: Vec<str>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+    let extra = Extra { tags: [], lost: [] }
+    let (i, begin) = read_blocks(input, mut extra)?
+    let mask = take_mask(mut extra, i.channels)
+    let output = std.sys.Fs.open(q.output, .ReadWriteCreateTrunc)?
+    let done: Result<u64, Bad> = try { .Ok(fill(input, i, begin, mask, mut extra, output, q)?) } catch {
+        Bad { why } => .Err(Bad { why })
+        std.sys.IoError { .. } => .Err(Bad { why: "cannot read ${q.input} or write ${q.output}" })
+    }
+    let _ = finish(q.output, move output, move done)?
+    lost.append_move(move extra.lost)
+}
+
+/// The header, the sound, and the texts behind it.
+priv fn fill(input: std.os.Fd, i: Info, begin: u64, mask: u32, mut extra: Extra, output: std.os.Fd, q: Asked) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+    let shape = shape_of(i.depth)
+    let f = Format { kind: shape.kind, channels: i.channels, rate: i.rate, mask }
+    let info = make_info(extra.tags, mut extra.lost)
+    let depth = i.depth
+    // Without a known length the header is written again at the end.
+    let room = i.total == 0
+    let behind = i.total * f.frame() % 2 + info.len()
+    let head = new_header(f, depth, i.total, behind, room)
+    if !write_piece(output, 0, head) { fail Bad { why: "cannot write the output" } }
+    let (n, sum, rest) = unpack(input, i, begin, output, head.len(), q.span, q.threads)?
+    if rest > 0 { extra.lost.push("$rest bytes behind the sound") }
+    if i.md5 == [0; 16] {
+        extra.lost.push("a check of the whole sound; the file has no MD5")
+    } else if sum != i.md5 {
+        fail Bad { why: "the MD5 of the sound is not the one in the file" }
+    }
+    let tail: Vec<u8> = []
+    if n * f.frame() % 2 == 1 { tail.push(0) }
+    tail.push_bytes(info)
+    if room { head = new_header(f, depth, n, tail.len(), true) }
+    if !write_piece(output, 0, head) || !write_piece(output, head.len() + n * f.frame(), tail) { fail Bad { why: "cannot write the output" } }
+    n
+}
+
+/// Does it. Names of what the new file does not have are added to `lost`.
+pub fn run(q: Asked, mut lost: Vec<str>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+    if same_file(q.input, q.output) { fail Bad { why: "the input and -o are the same file" } }
+    let input = std.sys.Fs.open(q.input, .Read)?
+    let done: Result<(), Bad> = try {
+        if q.encode { encode(q, input, mut lost)? } else { decode(q, input, mut lost)? }
+        .Ok(())
+    } catch {
+        Bad { why } => .Err(Bad { why })
+        std.sys.IoError { .. } => .Err(Bad { why: "cannot read ${q.input} or write ${q.output}" })
+    }
+    std.sys.Fs.close(move input) ?? ()
+    done?
+}

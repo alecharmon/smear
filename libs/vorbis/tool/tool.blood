@@ -1,0 +1,141 @@
+namespace vorbis.tool
+
+const USAGE: str = """
+    bbvorbis decode IN.ogg|IN.webm|IN.mkv -o OUT.wav
+
+    Writes the Vorbis sound of an Ogg, WebM or Matroska file as WAV and prints one line of JSON. Streams that stand one after
+    another in an Ogg file are joined.
+
+      -o FILE          the WAV to write
+      --format KIND    s16 (default), s24, s32 or f32
+      --stream N       only stream N of an Ogg file, counted from 1
+      --threads N      threads (default and maximum: the number of processors); the output does not depend on it
+    """
+
+priv struct Asked { input: str, output: str, kind: resample.Kind, stream: u64, threads: u64, block: u64 }
+
+priv fn whole_number(flag: str, v: str, lo: u64, hi: u64) -> u64 fails { vorbis.Bad } {
+    let n = std.num.parse_u64(v) catch { _ => fail vorbis.Bad { why: "$flag needs a whole number, not '$v'" } }
+    if n < lo || n > hi { fail vorbis.Bad { why: "$flag must be from $lo to $hi" } }
+    n
+}
+
+priv fn read_flags(a: Vec<str>, width: u64) -> Asked fails { vorbis.Bad } {
+    let q = Asked { input: "", output: "", kind: .S16, stream: 0, threads: width, block: vorbis.BLOCK }
+    let i: u64 = 1
+    while i < a.len() {
+        let f = a[i].clone()
+        i += 1
+        if !f.starts_with("-") {
+            if !q.input.is_empty() { fail vorbis.Bad { why: "more than one input: '${q.input}' and '$f'" } }
+            q.input = move f
+            continue
+        }
+        if i >= a.len() { fail vorbis.Bad { why: "$f needs a value, or is not an option" } }
+        let v = a[i].clone()
+        i += 1
+        if f == "-o" {
+            q.output = move v
+        } else if f == "--format" {
+            q.kind = if v == "s16" { .S16 } else if v == "s24" { .S24 } else if v == "s32" { .S32 } else if v == "f32" { .F32 } else { fail vorbis.Bad { why: "--format is s16, s24, s32 or f32" } }
+        } else if f == "--stream" {
+            q.stream = whole_number(f, v, 1, vorbis.MOST_LINKS)?
+        } else if f == "--threads" {
+            q.threads = std.num.min(whole_number(f, v, 1, 4096)?, width)
+        } else if f == "--block" {
+            // For tests: samples in a block.
+            q.block = whole_number(f, v, 1, 1000000000)?
+        } else {
+            fail vorbis.Bad { why: "unknown option $f" }
+        }
+    }
+    if q.input.is_empty() { fail vorbis.Bad { why: "no input" } }
+    if q.output.is_empty() { fail vorbis.Bad { why: "no output; it is given with -o" } }
+    q
+}
+
+/// Whether it is a file and not, say, /dev/null.
+priv fn is_plain(a: str) -> bool needs { std.sys.Fs } {
+    let x = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) catch { _ => return false }
+    x.kind == .File
+}
+
+priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let x = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) catch { _ => return false }
+    let y = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b)) catch { _ => return false }
+    x.inode == y.inode && x.dev == y.dev
+}
+
+/// Decodes everything in `s` to WAV; returns the line to print.
+priv fn write_wav(q: Asked, move s: vorbis.Source, input: std.os.Fd, output: std.os.Fd) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, vorbis.Bad } {
+    let head = s.links[0].head
+    let total: u64 = 0
+    for l in s.links { total += l.heard }
+    let f = resample.Format { kind: q.kind, channels: head.channels, rate: head.rate, mask: resample.usual_mask(head.channels) }
+    if head.rate * f.frame() > std.u32.MAX_U64 { fail vorbis.Bad { why: "${head.rate} samples per second are too many for a WAV file" } }
+    let (front, tail) = resample.new_header(f, total, false)
+    std.sys.Fs.write_all(output, front)?
+    let j = vorbis.Job.new(move s, q.kind, front.len(), q.block)
+    let workers: Vec<vorbis.Worker> = []
+    for _ in 0..std.num.min(q.threads, std.num.max(j.blocks.len(), 1)) { workers.push(vorbis.Worker.new(head.channels)) }
+    j.run(input, output, mut workers)?
+    if tail.len() > 0 { let _ = std.sys.Fs.write_at(output, front.len() + total * f.frame(), tail)? }
+    let c = j.source
+    "{\"container\":\"${c.kind}\",\"streams\":${c.links.len()},\"channels\":${head.channels},\"rate\":${head.rate},\"samples\":$total,\"packets\":${c.packets},\"skipped_start\":${c.links[0].skip},\"missing_samples\":${c.missing},\"bad_packets\":${c.bad},\"junk_bytes\":${c.junk}}\n"
+}
+
+priv fn work(q: Asked) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, vorbis.Bad } {
+    if same_file(q.input, q.output) { fail vorbis.Bad { why: "the input and -o are the same file" } }
+    let input = std.sys.Fs.open(q.input, .Read)?
+    // An input of the wrong kind must not cost an output that is there already.
+    let found: Result<vorbis.Source, vorbis.Bad> = try {
+        let s = vorbis.read_source(input)?
+        s.choose(q.stream)?
+        .Ok(move s)
+    } catch {
+        vorbis.Bad { why } => .Err(vorbis.Bad { why })
+        std.sys.IoError { .. } => .Err(vorbis.Bad { why: "cannot read ${q.input}" })
+    }
+    let s = match move found {
+        .Ok(x) => move x
+        .Err(e) => {
+            std.sys.Fs.close(move input) ?? ()
+            fail e
+        }
+    }
+    let output = std.sys.Fs.open(q.output, .ReadWriteCreateTrunc) catch {
+        e => {
+            std.sys.Fs.close(move input) ?? ()
+            fail e
+        }
+    }
+    let done: Result<str, vorbis.Bad> = try { .Ok(write_wav(q, move s, input, output)?) } catch {
+        vorbis.Bad { why } => .Err(vorbis.Bad { why })
+        std.sys.IoError { .. } => .Err(vorbis.Bad { why: "cannot read ${q.input} or write ${q.output}" })
+    }
+    std.sys.Fs.close(move input) ?? ()
+    std.sys.Fs.close(move output) ?? ()
+    if done.is_err() && is_plain(q.output) { std.sys.Fs.remove(q.output) ?? () }
+    std.sys.Stdio.write_out(done?)?
+}
+
+/// Runs one command with up to `width` threads; the answer is the exit status.
+pub fn run(a: Vec<str>, width: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if a.is_empty() || a[0] != "decode" {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    try {
+        work(read_flags(a, width)?)?
+        0
+    } catch {
+        vorbis.Bad { why } => {
+            std.sys.Stdio.eprintln("bbvorbis: $why")
+            1
+        }
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("bbvorbis: cannot read or write $path")
+            1
+        }
+    }
+}

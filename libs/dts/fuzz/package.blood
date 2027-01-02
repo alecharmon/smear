@@ -1,0 +1,10 @@
+/// Fuzzer for `dts`.
+Package {
+    name: "dts.fuzz"
+    entry: "dts.fuzz.main"
+    deps: [
+        Dep { name: "dts", caps: [.Fs, .Scheduler] }
+        Dep { name: "resample", caps: [.Fs, .Scheduler] }
+    ]
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+}

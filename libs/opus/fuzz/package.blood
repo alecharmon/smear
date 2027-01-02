@@ -1,0 +1,10 @@
+/// Fuzzer for `opus`.
+Package {
+    name: "opus.fuzz"
+    entry: "opus.fuzz.main"
+    deps: [
+        Dep { name: "opus", caps: [.Fs, .Scheduler] }
+        Dep { name: "opus.tool", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+    ]
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+}

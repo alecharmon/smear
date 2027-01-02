@@ -1,0 +1,9 @@
+/// The command `bbvorbis`.
+Package {
+    name: "vorbis.cli"
+    entry: "vorbis.cli.main"
+    deps: [
+        Dep { name: "vorbis.tool", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+    ]
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+}

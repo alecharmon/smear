@@ -104,7 +104,7 @@ priv fn try_file(data: Vec<u8>, mut r: Dice) -> bool needs { std.tasks.Tasks } f
         let forms = ["s16", "s24", "f32"]
         let mixes = ["loro", "ltrt", "auto"]
         let ranges = ["on", "off", "heavy"]
-        ac3.run(["decode", "in", "-o", "out", "--threads", if r.below(8) == 0 { "2" } else { "1" }, "--channels", channels[r.below(4)].clone(), "--format", forms[r.below(3)].clone(), "--mix", mixes[r.below(3)].clone(),
+        ac3.tool.run(["decode", "in", "-o", "out", "--threads", if r.below(8) == 0 { "2" } else { "1" }, "--channels", channels[r.below(4)].clone(), "--format", forms[r.below(3)].clone(), "--mix", mixes[r.below(3)].clone(),
             "--drc", ranges[r.below(3)].clone()], 2) == 0
     }
 }
@@ -134,8 +134,8 @@ priv fn try_packets(data: Vec<u8>, mut k: Bench) {
     }
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
         try {
             let args = std.os.args()
             if args.len() != 3 {

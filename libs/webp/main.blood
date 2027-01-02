@@ -135,7 +135,7 @@ priv fn target_of(q: Asked) -> Target needs { std.sys.Fs } fails { Bad } {
     .Many { name: move name, first }
 }
 
-priv fn run_encode(q: Asked) needs { std.sys.Host, std.tasks.Tasks } fails { Bad } {
+priv fn run_encode(q: Asked) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Bad } {
     let .Some((w, h)) = q.size else { fail Bad { why: "--size is missing" } }
     if q.format.is_empty() { fail Bad { why: "--format is missing" } }
     if q.most is .Some(_) { fail Bad { why: "--most-pixels is for decode" } }
@@ -164,12 +164,12 @@ priv fn run_encode(q: Asked) needs { std.sys.Host, std.tasks.Tasks } fails { Bad
     }
 }
 
-priv fn make(q: Asked, wish: Wish, target: Target, stdin: bool, data: [u8]) -> Report needs { std.sys.Host, std.tasks.Tasks } fails { Bad } {
+priv fn make(q: Asked, wish: Wish, target: Target, stdin: bool, data: [u8]) -> Report needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Bad } {
     if q.rate is .Some(rate) { return animate(wish, q.out, stdin, data, rate, if q.loops is .Some(n) { n } else { 0 }, q.threads)? }
     encode(wish, target, stdin, data, q.threads)?
 }
 
-priv fn run_decode(q: Asked) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { Bad } {
+priv fn run_decode(q: Asked) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Bad } {
     if q.size is .Some(_) || q.lossless || q.quality is .Some(_) || q.level is .Some(_) || q.rate is .Some(_) || q.loops is .Some(_) { fail Bad { why: "--size, --lossless, --quality, --level, --fps and --loop are for encode" } }
     let want: Wanted = if q.format == "rgb24" { .Rgb } else if q.format == "rgba" { .Rgba } else if q.format == "yuv420p" { .Yuv } else { .Auto }
     let dir = is_folder(q.out)
@@ -185,24 +185,22 @@ priv fn run_decode(q: Asked) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails
     if bad > 0 { 1 } else { 0 }
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let a = std.os.args()
-        if a.is_empty() || (a[0] != "encode" && a[0] != "decode") {
-            std.sys.Stdio.eprintln(USAGE)
-            return 2
-        }
-        try {
-            let q = read_flags(a, std.tasks.Tasks.width())?
-            if a[0] == "encode" {
-                run_encode(q)?
-                0
-            } else { run_decode(q)? }
-        } catch {
-            Bad { why } => {
-                std.sys.Stdio.eprintln("bbwebp: $why")
-                1
-            }
+/// What the command does with its arguments; the answer is its exit status.
+pub fn command(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if a.is_empty() || (a[0] != "encode" && a[0] != "decode") {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    try {
+        let q = read_flags(a, std.tasks.Tasks.width())?
+        if a[0] == "encode" {
+            run_encode(q)?
+            0
+        } else { run_decode(q)? }
+    } catch {
+        Bad { why } => {
+            std.sys.Stdio.eprintln("bbwebp: $why")
+            1
         }
     }
 }

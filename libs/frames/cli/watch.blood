@@ -1,0 +1,65 @@
+/// What ffmpeg says about the pictures while it sends them.
+///
+/// A video can change its colour space, its pixel format or its size on the way, for example after joining two files.
+/// Raw pictures in a pipe do not show that. So ffmpeg is asked to report the kind of every key frame, and of the first
+/// picture after it has set up its filters anew. Colours can change at key frames only; everything else makes ffmpeg
+/// set up its filters anew.
+namespace frames.cli
+
+/// The filters that make the reports. The pictures themselves pass unchanged.
+pub const WATCH: str = "[0:v:0]split[a][b];[b]select=key+not(n),showinfo=checksum=0,nullsink;[a]"
+
+/// `rest` is the beginning of a line that is not complete yet.
+pub struct Notes { rest: Vec<u8>, kind: str, colour: str, changed: bool }
+
+pub fn Notes.new() -> Notes { Notes { rest: [], kind: "", colour: "", changed: false } }
+
+/// Whether there were reports and all of them said the same.
+pub fn Notes.steady(n: Notes) -> bool { !n.changed && !n.kind.is_empty() && !n.colour.is_empty() }
+
+/// Takes in more of what ffmpeg says. Its error messages are passed on to standard error.
+pub fn Notes.add(mut n: Notes, more: [u8]) needs { std.sys.Stdio } {
+    for b in more {
+        if b == 10 || b == 13 {
+            let line = std.sys.decode_utf8_lossy(n.rest)
+            n.rest.clear()
+            if n.line(line) is .Some(said) { std.sys.Stdio.eprintln(said) }
+        } else if n.rest.len() < 65536 {
+            n.rest.push(b)
+        }
+    }
+}
+
+/// Reads one line. Returns what is to be passed on: errors, without the word that ffmpeg puts in for the level, and
+/// lines that do not come from ffmpeg's log at all.
+pub fn Notes.line(mut n: Notes, line: str) -> Option<str> {
+    // "[error] text" or "[h264 @ 0x5581] [error] text"
+    let at: u64 = 0
+    if line.contains(" @ ") && line.starts_with("[") {
+        let who = line.split("] ")
+        if who.len() > 1 { at = who[0].len + 2 }
+    }
+    let rest = line[at..line.len].clone()
+    for level in ["[error] ", "[fatal] ", "[panic] "] {
+        if rest.starts_with(level) { return .Some("${line[0..at]}${rest[level.len..rest.len]}") }
+    }
+    if !rest.starts_with("[info]") && !rest.starts_with("[warning]") {
+        return if line.is_empty() || line.contains("Last message repeated") { .None } else { .Some(line.clone()) }
+    }
+    if !line.starts_with("[Parsed_showinfo") { return .None }
+    let kind = ""
+    let colour = ""
+    for word in line.split(" ") {
+        if word.starts_with("fmt:") || word.starts_with("cl:") || word.starts_with("s:") { kind.push("$word ") }
+        if word.starts_with("color_range:") || word.starts_with("color_space:") { colour.push("$word ") }
+    }
+    if !kind.is_empty() {
+        if n.kind.is_empty() { n.kind = kind.clone() }
+        if n.kind != kind { n.changed = true }
+    }
+    if !colour.is_empty() {
+        if n.colour.is_empty() { n.colour = colour.clone() }
+        if n.colour != colour { n.changed = true }
+    }
+    .None
+}

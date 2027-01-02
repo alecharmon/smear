@@ -1,0 +1,10 @@
+/// Fuzzer for `ac3`.
+Package {
+    name: "ac3.fuzz"
+    entry: "ac3.fuzz.main"
+    deps: [
+        Dep { name: "ac3", caps: [.Fs, .Scheduler] }
+        Dep { name: "ac3.tool", caps: [.Fs, .Stdio, .Scheduler] }
+    ]
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+}

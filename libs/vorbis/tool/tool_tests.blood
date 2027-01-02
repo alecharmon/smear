@@ -1,0 +1,133 @@
+/// Command-line tests for `bbvorbis`.
+namespace vorbis.tool
+
+priv fn tool(a: Vec<str>) -> u8 needs { std.sys.Fs, std.tasks.Tasks } { provide { std.sys.Stdio.Null } { run(a, 4) } }
+
+/// The number after the four bytes `name` in the header, for example the length of the sound.
+priv fn data_at(w: [u8]) -> u64 { std.bytes.find(w, 12, w.len(), b"data") + 8 }
+
+priv fn value(w: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(w, at)) }
+
+test "made-up streams of all kinds sound as with libvorbis, for any cut and any number of threads" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for i in 0..vorbis.streams.KNOWN {
+            let k = vorbis.streams.known(i)
+            std.sys.Fs.write("in", k.bytes)?
+            assert tool(["decode", "in", "--format", "f32", "--threads", "1", "-o", "a.wav"]) == 0
+            let w = std.sys.Fs.read("a.wav")?
+            let at = data_at(w)
+            assert w.len() == at + k.samples * k.channels * 4
+            for v in k.values { assert (value(w, at + 4 * (v.0 * k.channels + v.1)) - v.2).abs() < 0.00003 }
+            for block in ["1", "777", "5000", "1000000"] {
+                assert tool(["decode", "in", "--format", "f32", "--threads", "3", "--block", block.clone(), "-o", "b.wav"]) == 0
+                assert std.sys.Fs.read("b.wav")? == w
+            }
+            // The other formats are the same numbers, rounded.
+            assert tool(["decode", "in", "-o", "b.wav"]) == 0
+            let s = std.sys.Fs.read("b.wav")?
+            let to = data_at(s)
+            assert s.len() == to + k.samples * k.channels * 2
+            for n in 0..k.samples * k.channels {
+                let x = std.f32.min(std.f32.max(value(w, at + 4 * n) * 32768.0, -32768.0), 32767.0)
+                assert (std.bytes.load_u16_le(s, to + 2 * n).to_i16().to_f32() - x).abs() <= 0.5
+            }
+        }
+    }
+}
+
+/// Where the pages of a file start.
+priv fn page_starts(b: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    while at + 27 <= b.len() {
+        out.push(at)
+        let n: u64 = b[at + 26].to_u64()
+        let size = 27 + n
+        for i in 0..n { size += b[at + 27 + i].to_u64() }
+        at += size
+    }
+    out
+}
+
+test "a page that is damaged or missing leaves silence, and what follows keeps its place" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let found: u64 = 0
+        for i in 0..vorbis.streams.KNOWN {
+            let k = vorbis.streams.known(i)
+            let starts = page_starts(k.bytes)
+            let frame = 4 * k.channels
+            std.sys.Fs.write("in", k.bytes)?
+            assert tool(["decode", "in", "--format", "f32", "-o", "a.wav"]) == 0
+            let whole = std.sys.Fs.read("a.wav")?
+            let at = data_at(whole)
+            for p in 3..std.num.max(starts.len(), 4) - 1 {
+                let before = std.bytes.load_u64_le(k.bytes, starts[p - 1] + 6)
+                let here = std.bytes.load_u64_le(k.bytes, starts[p] + 6)
+                let next = std.bytes.load_u64_le(k.bytes, starts[p + 1] + 6)
+                // Only pages of a stream that begins at 0, and no packets that go from page to page.
+                if before > here || here > next || next > k.samples || k.bytes[starts[p + 1] + 5] & 3 != 0 || k.bytes[starts[p] + 5] & 3 != 0 { continue }
+                for way in 0..2u64 {
+                    let b = k.bytes.clone()
+                    if way == 0 {
+                        std.bytes.set_byte(mut b, starts[p + 1] - 1, b[starts[p + 1] - 1] ^ 16)
+                    } else {
+                        let rest = b.view_of()[starts[p + 1]..].to_vec()
+                        b.truncate(starts[p])
+                        b.push_bytes(rest)
+                    }
+                    std.sys.Fs.write("in", b)?
+                    assert tool(["decode", "in", "--format", "f32", "--block", "300", "--threads", "3", "-o", "b.wav"]) == 0
+                    let got = std.sys.Fs.read("b.wav")?
+                    if got.len() != whole.len() { continue }
+                    // Up to the page all is there. Behind it the first packet has nothing to go on from.
+                    assert std.bytes.eq(whole.view_of()[0..at + before * frame], got.view_of()[0..at + before * frame])
+                    assert std.bytes.eq(whole.view_of()[at + next * frame..], got.view_of()[at + next * frame..])
+                    for i in at + before * frame..at + here * frame { assert got[i] == 0 }
+                    found += 1
+                }
+            }
+        }
+        assert found >= 4
+    }
+}
+
+test "streams one after another are joined, or one is chosen" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let a = vorbis.streams.known(3)
+        let b = vorbis.streams.known(0)
+        std.sys.Fs.write("in", a.bytes)?
+        assert tool(["decode", "in", "-o", "all.wav"]) == 0
+        let all = std.sys.Fs.read("all.wav")?
+        let head = data_at(all)
+        let at = head
+        let n: u64 = 1
+        while tool(["decode", "in", "--stream", "$n", "-o", "one.wav"]) == 0 {
+            let one = std.sys.Fs.read("one.wav")?
+            assert std.bytes.eq(one.view_of()[head..], all.view_of()[at..at + one.len() - head])
+            at += one.len() - head
+            n += 1
+        }
+        assert n > 2 && at == all.len()
+        // Another number of channels does not fit into the same file.
+        let both = a.bytes.clone()
+        both.push_bytes(b.bytes)
+        std.sys.Fs.write("in", both)?
+        assert tool(["decode", "in", "-o", "no.wav"]) == 1 && !std.sys.Fs.exists("no.wav")?
+        assert tool(["decode", "in", "--stream", "$n", "-o", "one.wav"]) == 0
+        assert data_at(std.sys.Fs.read("one.wav")?) + b.samples * b.channels * 2 == std.sys.Fs.read("one.wav")?.len()
+    }
+}
+
+test "what is no Vorbis file, and wrong use" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("in", b"OggS and nothing more".to_vec())?
+        assert tool(["decode", "in", "-o", "out"]) == 1 && !std.sys.Fs.exists("out")?
+        std.sys.Fs.write("in", [])?
+        assert tool(["decode", "in", "-o", "out"]) == 1
+        std.sys.Fs.write("in", b"\x1A\x45\xDF\xA3\x80".to_vec())?
+        assert tool(["decode", "in", "-o", "out"]) == 1
+        assert tool(["decode", "missing", "-o", "out"]) == 1
+        assert tool(["decode", "in"]) == 1 && tool(["decode", "in", "-o", "in"]) == 1 && tool(["decode", "in", "-o", "out", "--format", "u8"]) == 1
+        assert tool([]) == 2 && tool(["encode", "in", "-o", "out"]) == 2
+    }
+}

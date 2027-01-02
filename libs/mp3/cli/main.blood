@@ -1,0 +1,6 @@
+/// The bbmp3 command.
+namespace mp3.cli
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } { mp3.tool.run(std.os.args(), std.tasks.Tasks.width()) }
+}

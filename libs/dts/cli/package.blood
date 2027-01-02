@@ -1,0 +1,9 @@
+/// The command `bbdts`.
+Package {
+    name: "dts.cli"
+    entry: "dts.cli.main"
+    deps: [
+        Dep { name: "dts.tool", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+    ]
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+}

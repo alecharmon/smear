@@ -1,0 +1,8 @@
+/// Shared command logic of `bbflac`, separate from the library so projects that fetch `flac` do not need `.Stdio`.
+Package {
+    name: "flac.tool"
+    deps: [
+        Dep { name: "flac", caps: [.Fs, .Scheduler] }
+    ]
+    caps: [.Fs, .Stdio, .Scheduler]
+}

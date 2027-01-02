@@ -1,0 +1,49 @@
+namespace mp4
+
+/// The durations of all packets of a track together, in its time scale.
+pub fn length(m: Movie, track: u64) -> u64 fails { Bad } {
+    let sum = tables_end(m, m.tracks[track])?.to_u64()
+    let d = m.head.view_of()
+    for r in m.runs {
+        if r.track != track { continue }
+        let part: u64 = 0
+        if r.fields & HAS_DURATION == 0 {
+            part = r.count * r.preset.duration
+        } else {
+            let each = field_bytes(r.fields)
+            for i in 0..r.count { part += std.bytes.load_u32_be(d, r.at + i * each).to_u64() }
+        }
+        sum = time(sum + time(part)?.to_u64())?.to_u64()
+    }
+    sum
+}
+
+pub fn gcd(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    if x == 0 { 1 } else { x }
+}
+
+/// Macintosh language codes from 0 on (QuickTime File Format, "Language Code Values"), in the three
+/// letters of ISO 639-2/T.
+priv const OLD_LANGUAGES: [str; 34] = [
+    "eng", "fra", "deu", "ita", "nld", "swe", "spa", "dan", "por", "nor", "heb", "jpn", "ara", "fin", "ell", "isl", "mlt",
+    "tur", "hrv", "zho", "urd", "hin", "tha", "kor", "lit", "pol", "hun", "est", "lav", "sme", "fao", "fas", "rus", "zho",
+]
+
+/// A media header's language as three letters.
+pub fn language(code: u64) -> str {
+    if code < 0x400 { return if code < 34 { OLD_LANGUAGES[code].clone() } else { "und" } }
+    let out = ""
+    for shift in [10u64, 5, 0] {
+        let c = (code >> shift) & 31
+        if c == 0 || c > 26 { return "und" }
+        out.push_char(std.text.Char(c.to_u32() + 96))
+    }
+    out
+}

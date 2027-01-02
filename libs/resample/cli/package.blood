@@ -1,0 +1,9 @@
+/// The command `bbresample`.
+Package {
+    name: "resample.cli"
+    entry: "resample.cli.main"
+    deps: [
+        Dep { name: "resample", caps: [.Fs, .Scheduler] }
+    ]
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+}

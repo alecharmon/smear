@@ -2,5 +2,5 @@
 Package {
     name: "flac"
     version: "0.1.0"
-    entry: "flac.main"
+    caps: [.Fs, .Scheduler]
 }

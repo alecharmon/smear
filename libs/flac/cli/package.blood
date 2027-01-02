@@ -1,0 +1,9 @@
+/// The command `bbflac`.
+Package {
+    name: "flac.cli"
+    entry: "flac.cli.main"
+    deps: [
+        Dep { name: "flac.tool", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+    ]
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+}

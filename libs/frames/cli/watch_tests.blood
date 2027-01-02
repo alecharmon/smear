@@ -1,0 +1,35 @@
+namespace frames.cli
+
+const FIRST: str = "[Parsed_showinfo_2 @ 0x5d60] [info] n:   0 pts:      0 fmt:yuv420p cl:left sar:1/1 s:640x360 i:P iskey:1 type:I "
+const COLOUR: str = "[Parsed_showinfo_2 @ 0x5d60] [info] color_range:tv color_space:bt709 color_primaries:bt709 color_trc:bt709"
+
+fn after_lines(lines: Vec<str>) -> Notes {
+    let n = Notes.new()
+    for x in lines { let _ = n.line(x) }
+    n
+}
+
+test "watch: the same kind of picture all the way is steady" {
+    let n = after_lines([FIRST, COLOUR, "[info] Output #0, rawvideo, to 'pipe:':", FIRST.replace("n:   0", "n:   7"), COLOUR])
+    assert n.steady() && !n.changed
+}
+
+test "watch: another size, format, range or matrix is a change" {
+    for x in [FIRST.replace("640x360", "320x180"), FIRST.replace("yuv420p", "yuv444p"), COLOUR.replace(":tv", ":pc"), COLOUR.replace("space:bt709", "space:smpte170m")] {
+        let n = after_lines([FIRST, COLOUR, x.clone()])
+        assert n.changed && !n.steady()
+    }
+}
+
+test "watch: without reports nothing is taken for granted" {
+    assert !Notes.new().steady()
+    assert !after_lines([FIRST]).steady()
+}
+
+test "watch: errors are passed on, the rest is not" {
+    let n = Notes.new()
+    assert n.line("[h264 @ 0x5d60] [error] top block unavailable") == .Some("[h264 @ 0x5d60] top block unavailable")
+    assert n.line("[fatal] Conversion failed!") == .Some("Conversion failed!")
+    assert n.line("ffmpeg: error while loading shared libraries") == .Some("ffmpeg: error while loading shared libraries")
+    for quiet in ["", FIRST, "[info] Stream mapping: [error] ", "[mpegts @ 0x5d60] [warning] Packet corrupt", "    Last message repeated 3 times"] { assert n.line(quiet) is .None }
+}

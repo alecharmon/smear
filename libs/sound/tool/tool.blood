@@ -1,0 +1,457 @@
+/// The bbsound command.
+namespace sound.tool
+
+const USAGE: str = """
+    bbsound mix A.wav[:GAIN[:START]] B.wav[:GAIN[:START]] ... [--length longest|first|shortest] [--duck DB [--duck-level DB]] -o OUT.wav
+    bbsound volume IN.wav --gain DB -o OUT.wav
+    bbsound fade IN.wav [--in T] [--out T] [--curve linear|power|smooth|square] -o OUT.wav
+    bbsound trim IN.wav --silence DB [--keep T] [--inside [--min T]] -o OUT.wav
+    bbsound join A.wav B.wav ... [--crossfade T [--curve C]] -o OUT.wav
+    bbsound cut IN.wav [--from T] [--to T] -o OUT.wav
+
+    Times are 12, 12.5, 1:02.25 or 1:00:02; gains and levels are in dB, such as -6 or -6dB. In mix, START is in seconds.
+    One input can be -, raw samples from standard input, for example from ffmpeg.
+
+      --duck DB        lowers all inputs but the first by DB while the first is louder than --duck-level (default -40)
+      --silence DB     what is never further from 0 than this level is silence, for example -50
+      --keep T         silence that stays at both ends, and in place of a longer one inside (default 0.1)
+      --inside         shortens silence inside too, when it lasts at least --min T (default 0.5)
+      --crossfade T    lays the end of each sound over the start of the next
+      --over WHAT      sound over full scale in s16, s24 and s32: limit (default) lowers it around the peak,
+                       clip cuts the peak off
+      --format KIND    samples of the output: s16, s24, s32 or f32 (default: as the first input)
+      --in-rate HZ, --in-channels N, --in-format KIND
+                       what the raw samples are (little endian)
+      --threads N      threads (at most and by default the number of processors, and 2 where sound is only copied)
+    """
+
+priv struct Asked {
+    inputs: Vec<str>,
+    /// The options that were given.
+    flags: Vec<str>,
+    output: str,
+    kind: Option<resample.Kind>,
+    in_rate: u64,
+    in_channels: u64,
+    in_kind: Option<resample.Kind>,
+    threads: u64,
+    over: sound.Over,
+    gain: Option<f64>,
+    curve: sound.Curve,
+    fade_in: sound.Time,
+    fade_out: sound.Time,
+    from: sound.Time,
+    to: Option<sound.Time>,
+    level: Option<f64>,
+    keep: sound.Time,
+    least: sound.Time,
+    inside: bool,
+    crossfade: sound.Time,
+    length: str,
+    duck: Option<f64>,
+    duck_level: f64,
+}
+
+priv fn bad(why: str) -> resample.Bad { resample.Bad { why: why.clone() } }
+
+priv fn whole_number(flag: str, v: str, lo: u64, hi: u64) -> u64 fails { resample.Bad } {
+    let n = std.num.parse_u64(v) catch { _ => fail bad("$flag needs a whole number, not '$v'") }
+    if n < lo || n > hi { fail bad("$flag must be from $lo to $hi") }
+    n
+}
+
+priv fn kind_of(flag: str, v: str) -> resample.Kind fails { resample.Bad } {
+    if v == "s16" { .S16 } else if v == "s24" { .S24 } else if v == "s32" { .S32 } else if v == "f32" { .F32 } else { fail bad("$flag is s16, s24, s32 or f32") }
+}
+
+priv fn time_of(flag: str, v: str) -> sound.Time fails { resample.Bad } {
+    let .Some(t) = sound.read_time(v) else { fail bad("$flag needs a time such as 2.5 or 1:02.25, not '$v'") }
+    t
+}
+
+priv fn db_of(flag: str, v: str) -> f64 fails { resample.Bad } {
+    let .Some(x) = sound.read_db(v) else { fail bad("$flag needs decibels from -200 to 60, such as -6, not '$v'") }
+    x
+}
+
+priv fn read_flags(a: Vec<str>, width: u64) -> Asked fails { resample.Bad } {
+    let zero = sound.Time { secs: 0, nanos: 0 }
+    let q = Asked {
+        inputs: [], flags: [], output: "", kind: .None, in_rate: 0, in_channels: 0, in_kind: .None, threads: width, over: .Limit, gain: .None, curve: .Linear, fade_in: zero,
+        fade_out: zero, from: zero, to: .None, level: .None, keep: sound.Time { secs: 0, nanos: 100000000 }, least: sound.Time { secs: 0, nanos: 500000000 }, inside: false, crossfade: zero,
+        length: "longest", duck: .None, duck_level: -40.0,
+    }
+    let i: u64 = 1
+    while i < a.len() {
+        let f = a[i].clone()
+        i += 1
+        if !f.starts_with("-") || f == "-" || f.starts_with("-:") {
+            if f.is_empty() { fail bad("the name of an input is empty") }
+            q.inputs.push(move f)
+            continue
+        }
+        if q.flags.contains(f) { fail bad("$f is given twice") }
+        q.flags.push(f.clone())
+        if f == "--inside" {
+            q.inside = true
+            continue
+        }
+        if i >= a.len() { fail bad("$f needs a value, or is not an option") }
+        let v = a[i].clone()
+        i += 1
+        if f == "-o" {
+            q.output = move v
+        } else if f == "--format" {
+            q.kind = .Some(kind_of(f, v)?)
+        } else if f == "--in-rate" {
+            q.in_rate = whole_number(f, v, resample.MIN_RATE, resample.MAX_RATE)?
+        } else if f == "--in-channels" {
+            q.in_channels = whole_number(f, v, 1, resample.MAX_CHANNELS)?
+        } else if f == "--in-format" {
+            q.in_kind = .Some(kind_of(f, v)?)
+        } else if f == "--threads" {
+            let n = whole_number(f, v, 1, 4096)?
+            q.threads = if n < width { n } else { width }
+        } else if f == "--over" {
+            q.over = if v == "limit" { .Limit } else if v == "clip" { .Clip } else { fail bad("--over is limit or clip") }
+        } else if f == "--gain" {
+            q.gain = .Some(db_of(f, v)?)
+        } else if f == "--curve" {
+            q.curve = if v == "linear" { .Linear } else if v == "power" { .Power } else if v == "smooth" { .Smooth } else if v == "square" { .Square } else {
+                fail bad("--curve is linear, power, smooth or square")
+            }
+        } else if f == "--in" {
+            q.fade_in = time_of(f, v)?
+        } else if f == "--out" {
+            q.fade_out = time_of(f, v)?
+        } else if f == "--from" {
+            q.from = time_of(f, v)?
+        } else if f == "--to" {
+            q.to = .Some(time_of(f, v)?)
+        } else if f == "--silence" {
+            let x = db_of(f, v)?
+            if x >= 0.0 { fail bad("--silence must be below 0 dB") }
+            q.level = .Some(x)
+        } else if f == "--keep" {
+            q.keep = time_of(f, v)?
+        } else if f == "--min" {
+            q.least = time_of(f, v)?
+        } else if f == "--crossfade" {
+            q.crossfade = time_of(f, v)?
+        } else if f == "--length" {
+            if v != "longest" && v != "first" && v != "shortest" { fail bad("--length is longest, first or shortest") }
+            q.length = move v
+        } else if f == "--duck" {
+            let x = db_of(f, v)?
+            if x < 0.0 { fail bad("--duck says by how much to lower, for example 12") }
+            q.duck = .Some(x)
+        } else if f == "--duck-level" {
+            let x = db_of(f, v)?
+            if x >= 0.0 { fail bad("--duck-level must be below 0 dB") }
+            q.duck_level = x
+        } else {
+            fail bad("unknown option $f")
+        }
+    }
+    if q.inputs.is_empty() { fail bad("no input") }
+    if q.output.is_empty() { fail bad("no output; name it with -o") }
+    q
+}
+
+/// Refuses options that another command has, and a wrong number of inputs.
+priv fn expect(q: Asked, job: str, flags: [str], least: u64, most: u64) fails { resample.Bad } {
+    let common = ["-o", "--format", "--over", "--threads", "--in-rate", "--in-channels", "--in-format"]
+    for f in q.flags {
+        let known = false
+        for x in flags { if x == f { known = true } }
+        for x in common { if x == f { known = true } }
+        if !known { fail bad("$job has no option $f") }
+    }
+    if q.inputs.len() < least { fail bad("$job needs at least $least inputs") }
+    if q.inputs.len() > most { fail bad("$job takes at most $most input${if most == 1 { "" } else { "s" }}; '${q.inputs[most]}' is one too many") }
+}
+
+/// Whether it is a file and not, say, /dev/null.
+priv fn is_plain(a: str) -> bool needs { std.sys.Fs } {
+    let x = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) catch { _ => return false }
+    x.kind == .File
+}
+
+priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let x = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) catch { _ => return false }
+    let y = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b)) catch { _ => return false }
+    x.inode == y.inode && x.dev == y.dev
+}
+
+/// A new file beside the output that has no name any more: it is gone when it is closed, whatever happens.
+priv fn scratch(output: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError, resample.Bad } {
+    let beside = if is_plain(output) || !(std.sys.Fs.exists(output) ?? true) { output.clone() } else { "/tmp/bbsound" }
+    for i in 0..1000u64 {
+        let name = "$beside.raw$i"
+        let fd = std.sys.Fs.open(name, .ReadWriteCreateNew) catch {
+            std.sys.IoError { kind: .Exists, .. } => continue
+            e => fail e
+        }
+        std.sys.Fs.remove(name) ?? ()
+        return move fd
+    }
+    fail bad("cannot make a file for the raw samples beside $output")
+}
+
+const PIPE_BYTES: u64 = 1048576
+
+/// Standard input to `fd`; returns the number of bytes.
+priv fn drain(fd: std.os.Fd) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, resample.Bad } {
+    let buf = std.bytes.Bytes.with_capacity(PIPE_BYTES)
+    let at: u64 = 0
+    loop {
+        buf.clear()
+        while buf.len() < PIPE_BYTES { if std.sys.Stdio.read_in_max(mut buf, PIPE_BYTES - buf.len())? == 0 { break } }
+        if buf.is_empty() { return at }
+        if !sound.write_piece(fd, at, buf.view_of()) { fail bad("cannot store the raw samples beside the output") }
+        at += buf.len()
+    }
+}
+
+/// Opens an input, puts it at the end of `files` and returns what is in it.
+priv fn open_one(q: Asked, name: str, mut files: Vec<std.os.Fd>) -> resample.Wav needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, resample.Bad } {
+    if name == "-" {
+        let .Some(kind) = q.in_kind else { fail bad("raw samples need --in-rate, --in-channels and --in-format") }
+        if q.in_rate == 0 || q.in_channels == 0 { fail bad("raw samples need --in-rate, --in-channels and --in-format") }
+        let f = resample.Format { kind, channels: q.in_channels, rate: q.in_rate, mask: resample.usual_mask(q.in_channels) }
+        files.push_linear(scratch(q.output)?)
+        let n = drain(files.view_linear()[files.len_linear() - 1])? / f.frame()
+        if n == 0 { fail bad("no sound came from standard input") }
+        if n > sound.MAX_OUT { fail bad("too much sound from standard input") }
+        return resample.Wav { f, data_at: 0, frames: n }
+    }
+    if same_file(name, q.output) { fail bad("'$name' and -o are the same file") }
+    files.push_linear(std.sys.Fs.open(name, .Read)?)
+    resample.read_wav(files.view_linear()[files.len_linear() - 1]) catch {
+        resample.Bad { why } => fail bad("$name: $why")
+        std.sys.IoError { .. } => fail bad("cannot read '$name'")
+    }
+}
+
+/// Opens all inputs. The names were checked for `-`: at most one.
+priv fn open_all(q: Asked, names: Vec<str>, mut files: Vec<std.os.Fd>) -> Vec<resample.Wav> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, resample.Bad } {
+    let pipes: u64 = 0
+    for n in names { if n == "-" { pipes += 1 } }
+    if pipes > 1 { fail bad("only one input can be -") }
+    if pipes == 0 && (q.in_rate != 0 || q.in_channels != 0 || q.in_kind is .Some(_)) { fail bad("--in-rate, --in-channels and --in-format are for raw samples from standard input") }
+    if names.len() > sound.MAX_INPUTS { fail bad("${names.len()} inputs; at most ${sound.MAX_INPUTS} are supported") }
+    let out: Vec<resample.Wav> = []
+    for n in names { out.push(open_one(q, n, mut files)?) }
+    out
+}
+
+/// The samples of the output are those of the first input, its loudspeakers those of the input with the most.
+priv fn wanted(q: Asked, wavs: Vec<resample.Wav>) -> resample.Format {
+    let f = wavs[0].f
+    for w in wavs { if w.f.channels > f.channels { f = resample.Format { kind: f.kind, channels: w.f.channels, rate: f.rate, mask: w.f.mask } } }
+    resample.Format { kind: q.kind ?? f.kind, channels: f.channels, rate: f.rate, mask: f.mask }
+}
+
+priv fn mix_plan(q: Asked, voices: Vec<sound.Voice>, wavs: Vec<resample.Wav>) -> sound.Plan fails { resample.Bad } {
+    let to = wanted(q, wavs)
+    let tracks: Vec<sound.Track> = []
+    let clips: Vec<sound.Clip> = []
+    let longest: u64 = 0
+    let shortest = std.u64.MAX
+    let first: u64 = 0
+    for i in 0..wavs.len() {
+        let t = sound.Track.new(wavs[i], sound.factor(voices[i].gain), to)?
+        t.ducked = i > 0 && q.duck is .Some(_)
+        tracks.push(move t)
+        // Each at most 2^41, see `MAX_SECS` and `sound.MAX_OUT`.
+        let start = voices[i].start.frames(to.rate)
+        let end = start + wavs[i].frames
+        if i == 0 { first = end }
+        if end > longest { longest = end }
+        if end < shortest { shortest = end }
+        clips.push(sound.Clip.plain(i, 0, wavs[i].frames, start))
+    }
+    clips.sort_by { (a: sound.Clip, b: sound.Clip) -> Ordering => a.start.cmp(b.start) }
+    let frames = if q.length == "first" { first } else if q.length == "shortest" { shortest } else { longest }
+    let duck: Option<sound.Duck> = .None
+    if q.duck is .Some(x) { duck = .Some(sound.Duck { low: sound.factor(-x), level: sound.factor(q.duck_level) }) }
+    sound.Plan.new(to, frames, move tracks, move clips, q.over, duck)?
+}
+
+priv fn join_plan(q: Asked, wavs: Vec<resample.Wav>) -> sound.Plan fails { resample.Bad } {
+    let to = wanted(q, wavs)
+    let fade = q.crossfade.frames(to.rate)
+    let tracks: Vec<sound.Track> = []
+    let clips: Vec<sound.Clip> = []
+    let at: u64 = 0
+    for i in 0..wavs.len() {
+        let n = wavs[i].frames
+        let before = if i > 0 { fade } else { 0 }
+        let after = if i + 1 < wavs.len() { fade } else { 0 }
+        if n < before + after { fail bad("'${q.inputs[i]}' is shorter than its crossfades") }
+        at -= before
+        clips.push(sound.Clip { track: i.to_u32(), curve: q.curve, from: 0, frames: n, start: at, fade_in: before, fade_out: after })
+        tracks.push(sound.Track.new(wavs[i], 1.0, to)?)
+        at += n
+        if at > sound.MAX_OUT { fail bad("the output would have more than ${sound.MAX_OUT} frames") }
+    }
+    sound.Plan.new(to, at, move tracks, move clips, q.over, .None)?
+}
+
+/// A plan with one input.
+priv fn single(q: Asked, wav: resample.Wav, gain: f64, move clips: Vec<sound.Clip>, frames: u64) -> sound.Plan fails { resample.Bad } {
+    let to = wanted(q, [wav])
+    sound.Plan.new(to, frames, [sound.Track.new(wav, gain, to)?], move clips, q.over, .None)?
+}
+
+priv fn fade_plan(q: Asked, wav: resample.Wav) -> sound.Plan fails { resample.Bad } {
+    let (a, b) = (q.fade_in.frames(wav.f.rate), q.fade_out.frames(wav.f.rate))
+    if a == 0 && b == 0 { fail bad("fade needs --in T or --out T") }
+    if a > wav.frames || b > wav.frames { fail bad("the fade is longer than the sound, which has ${wav.frames} frames") }
+    single(q, wav, 1.0, [sound.Clip { track: 0, curve: q.curve, from: 0, frames: wav.frames, start: 0, fade_in: a, fade_out: b }], wav.frames)?
+}
+
+priv fn cut_plan(q: Asked, wav: resample.Wav) -> sound.Plan fails { resample.Bad } {
+    if !q.flags.contains("--from") && !q.flags.contains("--to") { fail bad("cut needs --from T or --to T") }
+    let from = q.from.frames(wav.f.rate)
+    let to = wav.frames
+    if q.to is .Some(t) { to = std.num.min(t.frames(wav.f.rate), wav.frames) }
+    if from >= wav.frames { fail bad("--from is behind the end of the sound, which has ${wav.frames} frames") }
+    if from >= to { fail bad("--to must be later than --from") }
+    single(q, wav, 1.0, [sound.Clip.plain(0, from, to - from, 0)], to - from)?
+}
+
+priv fn trim_plan(q: Asked, wav: resample.Wav, fd: std.os.Fd) -> sound.Plan needs { std.sys.Fs, std.tasks.Tasks } fails { resample.Bad } {
+    let .Some(db) = q.level else { fail bad("trim needs --silence DB, for example -50") }
+    if !q.inside && q.flags.contains("--min") { fail bad("--min is for --inside") }
+    let least = q.least.frames(wav.f.rate)
+    if least < wav.f.rate / 100 { fail bad("--min must be at least 0.01 seconds") }
+    let keep = q.keep.frames(wav.f.rate)
+    let s = sound.Search.new(wav.f, sound.factor(db), least, q.threads)
+    let found = sound.Found.none()
+    if q.inside { found = s.all(fd, wav)? } else {
+        let (a, b) = s.ends(fd, wav)?
+        found.first = a
+        found.last = b
+    }
+    if found.last == 0 { fail bad("nothing is louder than $db dB, so nothing would be left") }
+    let clips: Vec<sound.Clip> = []
+    let at: u64 = 0
+    for g in sound.kept(found, wav.frames, keep) {
+        clips.push(sound.Clip.plain(0, g.at, g.len, at))
+        at += g.len
+    }
+    single(q, wav, 1.0, move clips, at)?
+}
+
+/// The plan of the command.
+priv fn plan_of(job: str, q: Asked, voices: Vec<sound.Voice>, wavs: Vec<resample.Wav>, files: [std.os.Fd]) -> sound.Plan needs { std.sys.Fs, std.tasks.Tasks } fails { resample.Bad } {
+    if job == "mix" { return mix_plan(q, voices, wavs)? }
+    if job == "join" { return join_plan(q, wavs)? }
+    if job == "fade" { return fade_plan(q, wavs[0])? }
+    if job == "cut" { return cut_plan(q, wavs[0])? }
+    if job == "trim" { return trim_plan(q, wavs[0], files[0])? }
+    let .Some(db) = q.gain else { fail bad("volume needs --gain DB") }
+    single(q, wavs[0], sound.factor(db), [sound.Clip.plain(0, 0, wavs[0].frames, 0)], wavs[0].frames)?
+}
+
+/// Closes the output, and removes it when the work on it has failed.
+priv fn finish(path: str, move output: std.os.Fd, move done: Result<sound.Done, resample.Bad>) -> sound.Done needs { std.sys.Fs } fails { resample.Bad } {
+    let r = move done
+    std.sys.Fs.close(move output) catch { std.sys.IoError { .. } => r = .Err(bad("cannot write $path")) }
+    if r.is_err() && is_plain(path) { std.sys.Fs.remove(path) ?? () }
+    r?
+}
+
+/// Writes the whole WAV.
+priv fn fill(p: sound.Plan, files: Vec<std.os.Fd>, output: std.os.Fd, threads: u64) -> sound.Done needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, resample.Bad } {
+    let (head, tail) = resample.new_header(p.to, p.frames, false)
+    std.sys.Fs.write_all(output, head)?
+    let workers = sound.make_workers(threads)
+    let d = sound.make(p, files, output, head.len(), mut workers)?
+    if !tail.is_empty() { let _ = std.sys.Fs.write_at(output, head.len() + p.frames * p.to.frame(), tail)? }
+    d
+}
+
+priv fn work(job: str, q: Asked, voices: Vec<sound.Voice>, names: Vec<str>, mut files: Vec<std.os.Fd>) -> (resample.Format, sound.Done)
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, resample.Bad }
+{
+    let wavs = open_all(q, names, mut files)?
+    let p = plan_of(job, q, voices, wavs, files.view_linear())?
+    // Opened only now: an input that is no sound must not cost an output that is there already.
+    let output = std.sys.Fs.open(q.output, .ReadWriteCreateTrunc)?
+    // Linux writes to one file one after the other. A copy is as fast with two threads as with more, for less work.
+    let threads = if p.copies() && q.threads > 2 && !q.flags.contains("--threads") { 2 } else { q.threads }
+    let done: Result<sound.Done, resample.Bad> = try { .Ok(fill(p, files, output, threads)?) } catch {
+        resample.Bad { why } => .Err(resample.Bad { why })
+        std.sys.IoError { .. } => .Err(bad("cannot write ${q.output}"))
+    }
+    (p.to, finish(q.output, move output, move done)?)
+}
+
+/// Decibels with two places, for the answer.
+priv fn hundredths(db: f64) -> str {
+    let n = std.f64.floor(db.abs() * 100.0 + 0.5).to_u64()
+    let rest = n % 100
+    "${n / 100}.${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+priv fn decibels(x: f64) -> f64 { 20.0 * std.f64.log10(x) }
+
+priv fn command(a: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, resample.Bad } {
+    let job = a[0].clone()
+    let q = read_flags(a, std.tasks.Tasks.width())?
+    if job == "mix" { expect(q, job, ["--length", "--duck", "--duck-level"], 1, sound.MAX_INPUTS)? }
+    else if job == "volume" { expect(q, job, ["--gain"], 1, 1)? }
+    else if job == "fade" { expect(q, job, ["--in", "--out", "--curve"], 1, 1)? }
+    else if job == "trim" { expect(q, job, ["--silence", "--keep", "--inside", "--min"], 1, 1)? }
+    else if job == "join" { expect(q, job, ["--crossfade", "--curve"], 1, sound.MAX_INPUTS)? }
+    else if job == "cut" { expect(q, job, ["--from", "--to"], 1, 1)? }
+    else { fail bad("unknown command '$job'; there are mix, volume, fade, trim, join and cut") }
+    let voices: Vec<sound.Voice> = []
+    let names: Vec<str> = []
+    for s in q.inputs {
+        if job == "mix" {
+            let v = sound.read_voice(s)
+            if v.name.is_empty() { fail bad("the name of an input is empty") }
+            names.push(v.name.clone())
+            voices.push(move v)
+        } else { names.push(s.clone()) }
+    }
+    let files = Vec.new_linear<std.os.Fd>()
+    let done: Result<(resample.Format, sound.Done), resample.Bad> = try { .Ok(work(job, q, voices, names, mut files)?) } catch {
+        resample.Bad { why } => .Err(resample.Bad { why })
+        std.sys.IoError { path, .. } => .Err(bad("cannot read or write ${if path.is_empty() { "a file" } else { path }}"))
+    }
+    files.drain_with { move fd => std.sys.Fs.close_quiet(move fd) }
+    let (to, d) = done?
+    if d.lowest < 1.0 {
+        std.sys.Stdio.eprintln("bbsound: the sound goes ${hundredths(decibels(d.top))} dB over full scale; the limiter lowered it there by up to ${hundredths(decibels(d.lowest))} dB")
+    }
+    if d.cut > 0 { std.sys.Stdio.eprintln("bbsound: ${d.cut} samples were cut off at full scale") }
+    std.sys.Stdio.write_out(
+        "{\"rate\":${to.rate},\"channels\":${to.channels},\"format\":\"${to.kind.name()}\",\"frames\":${d.frames},\"limited_db\":${hundredths(decibels(d.lowest))},\"clipped\":${d.cut}}\n",
+    )?
+}
+
+
+/// Runs one command line and returns the exit status. For programs that have this one inside.
+pub fn command_line(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if a.is_empty() || a[0] == "--help" || a[0] == "-h" {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    try {
+        command(a)?
+        0
+    } catch {
+        resample.Bad { why } => {
+            std.sys.Stdio.eprintln("bbsound: $why")
+            1
+        }
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("bbsound: cannot read or write $path")
+            1
+        }
+    }
+}

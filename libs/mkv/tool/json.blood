@@ -1,0 +1,149 @@
+namespace mkv.tool
+
+/// Full buffers go out at this size.
+const FLUSH: u64 = 256 * 1024
+
+/// Prints what is in the file as JSON, in the form of `bbmp4 probe`. The times are those that the new MP4
+/// file gets; for tracks that cannot be stored they are those of the file.
+pub fn print_probe(mut f: mkv.File, packets: bool) needs { std.sys.Stdio } fails { mp4.Bad, std.sys.IoError } {
+    let timings: Vec<mkv.Timing> = []
+    for i in 0..f.tracks.len() {
+        let t = f.tracks[i]
+        timings.push(if t.packets.is_empty() { mkv.plain_times(t, f.tick)? } else { times_of(f, i)? })
+        // The lists are long, and only the new ones are needed.
+        let count = f.tracks[i].packets.len()
+        f.tracks[i].packets = []
+        let _ = count
+    }
+    let length: f64 = 0.0
+    let first: f64 = 0.0
+    let any = false
+    for x in timings {
+        if x.packets.is_empty() { continue }
+        let a = x.from.to_f64() / x.rate.to_f64()
+        let b = x.to.to_f64() / x.rate.to_f64()
+        if !any || a < first { first = a }
+        if !any || b > length { length = b }
+        any = true
+    }
+    let out = std.bytes.Bytes.with_capacity(FLUSH + 4096)
+    out.push_str("{\"brand\":\"")
+    out.push_str(f.kind)
+    out.push_str("\",\"fragmented\":false,\"incomplete\":")
+    out.push_str(if f.incomplete { "true" } else { "false" })
+    out.push_str(",\"bytes\":")
+    out.push_u64(f.size)
+    let rate = std.num.min(mkv.SECOND / mkv.gcd(mkv.SECOND, f.tick), 1_000_000)
+    out.push_str(",\"timescale\":")
+    out.push_u64(rate)
+    out.push_str(",\"duration\":")
+    out.push_u64(std.f64.round((length - first) * rate.to_f64()).to_u64())
+    out.push_str(",\"tracks\":[")
+    for i in 0..timings.len() {
+        out.push_str(if i == 0 { "\n" } else { ",\n" })
+        put_track(mut out, f.tracks[i], i, timings[i])?
+    }
+    out.push_str("\n]")
+    if packets {
+        out.push_str(",\"packets\":[")
+        let begin = true
+        for i in 0..timings.len() {
+            for p in timings[i].packets {
+                out.push_str(if begin { "\n{\"track\":" } else { ",\n{\"track\":" })
+                begin = false
+                out.push_u64(i)
+                out.push_str(",\"dts\":")
+                out.push_i64(p.dts)
+                out.push_str(",\"pts\":")
+                out.push_i64(p.pts)
+                out.push_str(",\"duration\":")
+                out.push_u64(p.duration)
+                out.push_str(",\"size\":")
+                out.push_u64(p.size)
+                out.push_str(",\"position\":")
+                out.push_u64(p.pos)
+                out.push_str(if p.key { ",\"keyframe\":true" } else { ",\"keyframe\":false" })
+                let hidden = p.pts + p.duration.to_i64() <= timings[i].from
+                out.push_str(if hidden { ",\"hidden\":true}" } else { ",\"hidden\":false}" })
+                if out.len() >= FLUSH {
+                    std.sys.Stdio.write_out(out)?
+                    out.clear()
+                }
+            }
+        }
+        out.push_str("\n]")
+    }
+    out.push_str("}\n")
+    std.sys.Stdio.write_out(out)?
+}
+
+/// The times of a track: as in the new file if it can be stored.
+fn times_of(f: mkv.File, i: u64) -> mkv.Timing fails { mp4.Bad } {
+    let t = f.tracks[i]
+    let x = try { mkv.lane(f, i)?.timing } catch { mp4.Bad { .. } => return mkv.plain_times(t, f.tick)? }
+    // The packets of an MP4 file last until the next one.
+    let n = x.packets.len()
+    for k in 0..n - 1 { x.packets[k].duration = (x.packets[k + 1].dts - x.packets[k].dts).to_u64() }
+    x
+}
+
+/// Text inside quotation marks.
+pub fn put_text(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for b in std.bytes.of_str(s) {
+        if b == '"' || b == '\\' { out.push_byte('\\') }
+        if b >= 32 { out.push_byte(b) } else { out.push_byte(' ') }
+    }
+    out.push_byte('"')
+}
+
+fn put_track(mut out: std.bytes.Bytes, t: mkv.Track, i: u64, x: mkv.Timing) fails { mp4.Bad } {
+    out.push_str("{\"track\":")
+    out.push_u64(i)
+    out.push_str(",\"id\":")
+    out.push_u64(t.number)
+    out.push_str(",\"type\":\"")
+    out.push_str(if t.kind == mkv.PICTURE { "video" } else if t.kind == mkv.SOUND { "audio" } else { mkv.kind_name(t.kind) })
+    out.push_str("\",\"codec\":")
+    put_text(mut out, mkv.codec_name(t))
+    out.push_str(",\"format\":")
+    put_text(mut out, t.codec_id)
+    out.push_str(",\"language\":\"")
+    out.push_str(mkv.language(t.language))
+    out.push_byte('"')
+    let ticks: u64 = 0
+    for p in x.packets { ticks += p.duration }
+    let n = x.packets.len()
+    if t.kind == mkv.PICTURE {
+        out.push_str(",\"width\":")
+        out.push_u64(t.width)
+        out.push_str(",\"height\":")
+        out.push_u64(t.height)
+        let g = mkv.gcd(n * x.rate, ticks)
+        out.push_str(",\"frame_rate\":\"")
+        out.push_u64(if ticks == 0 { 0 } else { n * x.rate / g })
+        out.push_byte('/')
+        out.push_u64(if ticks == 0 { 1 } else { ticks / g })
+        out.push_byte('"')
+    }
+    if t.kind == mkv.SOUND {
+        out.push_str(",\"sample_rate\":")
+        out.push_u64(if t.codec == .Other || n == 0 { std.f64.round(std.f64.abs(t.rate)).to_u64() } else { x.rate })
+        out.push_str(",\"channels\":")
+        out.push_u64(t.channels)
+    }
+    out.push_str(",\"timescale\":")
+    out.push_u64(x.rate)
+    out.push_str(",\"duration\":")
+    out.push_u64(ticks)
+    out.push_str(",\"seconds\":")
+    let micros = mp4.scale(ticks % x.rate, 1_000_000, x.rate)?
+    out.push_u64(ticks / x.rate + micros / 1_000_000)
+    out.push_byte('.')
+    let digits = std.bytes.Bytes.new()
+    digits.push_u64(micros % 1_000_000 + 1_000_000)
+    out.push_bytes(digits.view_of()[1..])
+    out.push_str(",\"packets\":")
+    out.push_u64(n)
+    out.push_str(",\"missing\":0}")
+}

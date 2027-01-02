@@ -1,0 +1,6 @@
+/// The bbflac command.
+namespace flac.cli
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } { flac.tool.command_line(std.os.args()) }
+}

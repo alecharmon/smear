@@ -1,0 +1,12 @@
+/// Fuzzer for `vorbis`.
+Package {
+    name: "vorbis.fuzz"
+    entry: "vorbis.fuzz.main"
+    deps: [
+        Dep { name: "vorbis", caps: [.Fs, .Scheduler] }
+        Dep { name: "vorbis.tool", caps: [.Fs, .Stdio, .Scheduler] }
+        Dep { name: "opus", caps: [.Fs, .Scheduler] }
+        Dep { name: "resample", caps: [.Fs, .Scheduler] }
+    ]
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+}

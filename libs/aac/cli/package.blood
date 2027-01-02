@@ -1,0 +1,9 @@
+/// The command `bbaac`.
+Package {
+    name: "aac.cli"
+    entry: "aac.cli.main"
+    deps: [
+        Dep { name: "aac.tool", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+    ]
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+}

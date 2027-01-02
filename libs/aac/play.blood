@@ -1,0 +1,52 @@
+namespace aac
+
+pub struct Refused { why: str }
+
+pub fn play_all(s: Song, input: std.os.Fd, output: std.os.Fd, threads: u64, floating: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Refused } {
+    let heard: u64 = 0
+    for (a, b) in s.pieces { heard += b - a }
+    let f = loud.Format { kind: if floating { .F32 } else { .S16 }, channels: s.channels, rate: s.rate, mask: 0 }
+    let fmt: Vec<u8> = []
+    fmt.push_u16_le(if s.channels == 6 { 0xFFFE } else if floating { 3 } else { 1 })
+    fmt.push_u16_le(s.channels.to_u16())
+    fmt.push_u32_le(s.rate.to_u32())
+    fmt.push_u32_le((s.rate * f.frame()).to_u32())
+    fmt.push_u16_le(f.frame().to_u16())
+    fmt.push_u16_le((8 * f.kind.bytes()).to_u16())
+    if s.channels == 6 {
+        // WAVE_FORMAT_EXTENSIBLE, 32-bit IEEE float in FL FR FC LFE BL BR order.
+        fmt.push_u16_le(22)
+        fmt.push_u16_le(32)
+        fmt.push_u32_le(0x3F)
+        fmt.push_bytes(b"\x03\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xAA\x00\x38\x9B\x71")
+    }
+    let none: Vec<u8> = []
+    let (head, _) = loud.new_header(loud.Wav { f, data_at: 0, frames: heard, fmt: move fmt, extras: [] }, none)
+    std.sys.Fs.write_all(output, head)?
+    let count = s.place.len() / STRETCH + (if s.place.len() % STRETCH == 0 { 0 } else { 1 })
+    let k = Desk { t: Reading.new(), g: Grid.new(s.rate_index), turns: Turns.new(), floating }
+    let players: Vec<Player> = []
+    for _ in 0..std.num.min(std.num.max(threads, 1), count) { players.push(Player.new(s.channels)) }
+    let next = std.sync.Atomic.new(0u64)
+    std.tasks.par_for_chunks_mut(mut players, 1) { _, w =>
+        loop {
+            // Stretches are taken in order, so the first wrong packet of the file is always found.
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= count { break }
+            if !play(k, s, input, output, head.len(), i, mut w[0]) {
+                next.store(count, .Relaxed)
+                break
+            }
+        }
+    }
+    let first = std.u64.MAX
+    let wrong = Wrong.Nothing
+    for w in players {
+        if w.unread { fail Refused { why: "cannot read the packets or write the sound" } }
+        if w.wrong != .Nothing && w.fault < first {
+            first = w.fault
+            wrong = w.wrong
+        }
+    }
+    if wrong != .Nothing { fail Refused { why: "packet $first ${wrong.text()}" } }
+}

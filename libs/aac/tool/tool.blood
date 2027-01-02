@@ -1,0 +1,266 @@
+namespace aac.tool
+
+const USAGE: str = """
+    bbaac encode IN.wav --bitrate RATE -o OUT.m4a
+    bbaac decode IN.m4a [--format s16|f32] [--whole-end] -o OUT.wav
+
+    decode writes the first sound track of an MP4, M4A or MOV file as a WAV file (16-bit PCM or 32-bit float). It takes AAC-LC with 1 or 2
+    channels. The edit list is followed: a delay from encoding is left out and the length is exact. With --whole-end the
+    sound goes on to the end of its last packet.
+
+    encode writes the sound of a WAV file as AAC-LC into an M4A file. It takes 1 or 2 channels at 44100 or 48000 Hz, as whole
+    numbers of 16, 24 or 32 bits or as 32 bit float.
+
+      --format FMT     decode as s16 (default) or f32, preserving fractional samples and headroom
+      --bitrate RATE   bits per second on average, 48k to 256k (default 128k)
+      -o FILE          the file to write
+
+      --threads N      threads (default and maximum: the number of processors). The file does not depend on it.
+    """
+
+/// Longer sound than this does not fit into the tables of the file.
+const MOST_SAMPLES: u64 = 4294966272
+
+priv struct Asked { input: str, output: str, bitrate: u64, threads: u64, whole_end: bool = false, floating: bool = false }
+
+priv fn read_bitrate(v: str) -> u64 fails { aac.Refused } {
+    let digits = if v.ends_with("k") { v[..v.len() - 1].clone() } else { v.clone() }
+    let n = std.num.parse_u64(digits) catch { _ => fail aac.Refused { why: "--bitrate needs a number like 128k, not '$v'" } }
+    if n <= 1000000 && v.ends_with("k") { n *= 1000 }
+    if n < 48000 || n > 256000 { fail aac.Refused { why: "--bitrate must be from 48k to 256k" } }
+    n
+}
+
+priv fn read_flags(a: Vec<str>, width: u64) -> Asked fails { aac.Refused } {
+    let q = Asked { input: "", output: "", bitrate: 128000, threads: width }
+    let i: u64 = 1
+    while i < a.len() {
+        let f = a[i].clone()
+        i += 1
+        if !f.starts_with("-") {
+            if !q.input.is_empty() { fail aac.Refused { why: "more than one input: '${q.input}' and '$f'" } }
+            q.input = move f
+            continue
+        }
+        if f == "--whole-end" && a[0] == "decode" {
+            q.whole_end = true
+            continue
+        }
+        if i >= a.len() { fail aac.Refused { why: "$f needs a value, or is not an option" } }
+        let v = a[i].clone()
+        i += 1
+        if f == "--bitrate" && a[0] == "encode" {
+            q.bitrate = read_bitrate(v)?
+        } else if f == "--format" && a[0] == "decode" {
+            if v != "s16" && v != "f32" { fail aac.Refused { why: "--format must be s16 or f32" } }
+            q.floating = v == "f32"
+        } else if f == "-o" {
+            q.output = move v
+        } else if f == "--threads" {
+            let n = std.num.parse_u64(v) catch { _ => fail aac.Refused { why: "--threads needs a whole number, not '$v'" } }
+            if n == 0 { fail aac.Refused { why: "--threads must be at least 1" } }
+            q.threads = if n < width { n } else { width }
+        } else {
+            fail aac.Refused { why: "unknown option $f" }
+        }
+    }
+    if q.input.is_empty() { fail aac.Refused { why: "no input" } }
+    if q.output.is_empty() { fail aac.Refused { why: "no output: -o is missing" } }
+    q
+}
+
+/// Reads the sound of some frames, and a little around it, into w.sound.
+priv fn take_sound(p: aac.Plan, wav: loud.Wav, fd: std.os.Fd, first: u64, frames: u64, mut w: aac.Worker) -> bool needs { std.sys.Fs } {
+    let lead = aac.BEFORE * aac.FRAME
+    let from = if first * aac.FRAME < lead { 0 } else { first * aac.FRAME - lead }
+    let gap = from + lead - first * aac.FRAME
+    let len = (frames + aac.BEFORE + aac.AFTER) * aac.FRAME
+    let to = from + len - gap
+    if to > p.samples { to = p.samples }
+    let n = if to > from { to - from } else { 0 }
+    if n > 0 && !loud.read_frames(wav.f, fd, wav.data_at, from, to, mut w.raw) { return false }
+    let raw = w.raw.view_of()
+    for c in 0..p.channels {
+        let at = c * (aac.PART + aac.BEFORE + aac.AFTER) * aac.FRAME
+        for i in at..at + gap { w.sound[i] = 0.0 }
+        if n > 0 { loud.take_channel(wav.f, raw[c * wav.f.kind.bytes()..], mut w.sound[at + gap..at + gap + n]) }
+        for i in at + gap..at + gap + n { w.sound[i] = std.f32.clamp(w.sound[i], -4.0, 4.0) * 32768.0 }
+        for i in at + gap + n..at + len { w.sound[i] = 0.0 }
+    }
+    true
+}
+
+/// Settles the reservoir where part k ends.
+priv fn file_joint(p: aac.Plan, wav: loud.Wav, fd: std.os.Fd, k: u64, mut w: aac.Worker) -> bool needs { std.sys.Fs } {
+    let first = (k + 1) * aac.PART - aac.WING
+    let frames = std.num.min(p.frames - first, 2 * aac.WING)
+    if !take_sound(p, wav, fd, first, frames, mut w) { return false }
+    w.levels.push((k, aac.joint_level(p, frames, mut w)))
+    true
+}
+
+/// Encodes part k.
+priv fn file_part(p: aac.Plan, wav: loud.Wav, fd: std.os.Fd, k: u64, levels: Vec<f64>, mut w: aac.Worker) -> bool needs { std.sys.Fs } {
+    let first = k * aac.PART
+    let frames = std.num.min(p.frames - first, aac.PART)
+    if !take_sound(p, wav, fd, first, frames, mut w) { return false }
+    let made = aac.encode_part(p, frames, k == 0, levels[k], levels[k + 1], mut w)
+    w.parts.push(k)
+    w.made.push(move made)
+    true
+}
+
+priv fn encode(q: Asked, move set: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, aac.Refused, loud.Bad, mp4.Bad } {
+    let fd = std.sys.Fs.open(q.input, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let wav = loud.read_wav(fd)?
+    if mp4.Input.of(q.input, fd)?.is_at(q.output) { fail aac.Refused { why: "the input and -o are the same file" } }
+    if wav.f.channels > 2 { fail aac.Refused { why: "${wav.f.channels} channels; 1 and 2 are supported" } }
+    if wav.f.rate != 44100 && wav.f.rate != 48000 { fail aac.Refused { why: "${wav.f.rate} samples per second; 44100 and 48000 are supported" } }
+    if wav.frames == 0 { fail aac.Refused { why: "there is no sound in ${q.input}" } }
+    if wav.frames > MOST_SAMPLES { fail aac.Refused { why: "the sound is longer than $MOST_SAMPLES samples" } }
+    let k = read_knobs(set, q.bitrate / wav.f.channels)
+    let p = aac.Plan.new(wav.f.rate, wav.f.channels, wav.frames, q.bitrate, k)
+    let count = p.frames / aac.PART + (if p.frames % aac.PART == 0 { 0 } else { 1 })
+    let workers: Vec<aac.Worker> = []
+    for _ in 0..(if q.threads < count { q.threads } else { count }) { workers.push(aac.Worker.new(p)) }
+    // First the places where parts meet, then the parts.
+    let levels: Vec<f64> = Vec.filled(count + 1, p.usual_level())
+    let next = std.sync.Atomic.new(0u64)
+    std.tasks.par_for_chunks_mut(mut workers, 1) { _, w =>
+        loop {
+            let k = next.fetch_add(1, .Relaxed)
+            if k + 1 >= count { break }
+            if !file_joint(p, wav, fd, k, mut w[0]) {
+                w[0].fault = true
+                break
+            }
+        }
+    }
+    for w in workers { for (k, level) in w.levels { levels[k + 1] = level } }
+    next.store(0, .Relaxed)
+    std.tasks.par_for_chunks_mut(mut workers, 1) { _, w =>
+        loop {
+            let k = next.fetch_add(1, .Relaxed)
+            if k >= count || w[0].fault { break }
+            if !file_part(p, wav, fd, k, levels, mut w[0]) {
+                w[0].fault = true
+                break
+            }
+        }
+    }
+    let parts: Vec<aac.Made> = []
+    for _ in 0..count { parts.push(aac.Made { bytes: [], sizes: [] }) }
+    for w in mut workers {
+        if w.fault { fail aac.Refused { why: "cannot read the sound in ${q.input}" } }
+        for i in 0..w.parts.len() {
+            parts[w.parts[i]].bytes = std.mem.replace(mut w.made[i].bytes, [])
+            parts[w.parts[i]].sizes = std.mem.replace(mut w.made[i].sizes, [])
+        }
+    }
+    aac.write_movie(p, move parts, q.output)?
+}
+
+/// Decodes the packets of a file that is open into another one.
+priv fn decode(q: Asked) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, aac.Refused, mp4.Bad } {
+    let input = std.sys.Fs.open(q.input, .Read)?
+    defer std.sys.Fs.close_quiet(move input)
+    write_song_to(q.input, q.output, q.threads, q.whole_end, q.floating, input, aac.read_song(mp4.Movie.read(input)?)?)?
+}
+
+/// For experiments only: BBAAC_KNOBS="name=value ..." replaces numbers of the encoder. Nothing checks them.
+priv fn read_knobs(v: str, bitrate: u64) -> aac.Knobs {
+    let k = aac.Knobs.new(bitrate)
+    for item in std.text.split(v, " ") {
+        let at = std.text.find(item, "=") catch { _ => continue }
+        let name = item[..at]
+        let x = std.num.parse_f64(item[at + 1..]) ?? 0.0
+        if name == "up" { k.up_db = x }
+        if name == "down" { k.down_db = x }
+        if name == "under" { k.under_db = x }
+        if name == "unders" { k.under_short_db = x }
+        if name == "low" { k.hold_low = x.to_f32() }
+        if name == "high" { k.hold_high = x.to_f32() }
+        if name == "attack" { k.attack = x.to_f32() }
+        if name == "long" { k.long_form = x.to_u64() }
+        if name == "short" { k.short_form = x.to_u64() }
+        if name == "cutoff" { k.cutoff = x }
+        if name == "level" { k.level = x }
+        if name == "law" { k.law = x }
+        if name == "round" { k.round = x.to_f32() }
+        if name == "deep" { k.deep_db = x }
+        if name == "deepto" { k.deep_to = x }
+        if name == "lazy" { k.lazy = x.to_i32() }
+        if name == "sides" { k.all_sides = x.to_f32() }
+        if name == "refill" { k.refill = x.to_f32() }
+        if name == "nshort" { k.noise_short = x.to_f32() }
+        if name == "floor" { k.floor = x.to_f32() }
+        if name == "nfrom" { k.noise_from = x }
+        if name == "neven" { k.noise_even = x.to_f32() }
+        if name == "nover" { k.noise_over = x.to_f32() }
+        if name == "ncalm" { k.noise_calm = x.to_f32() }
+    }
+    k
+}
+
+/// Runs one command line and returns the exit status: 0 done, 1 refused, 2 wrong use.
+pub fn run(a: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if a.is_empty() || (a[0] != "encode" && a[0] != "decode") {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    try {
+        let q = read_flags(a, std.tasks.Tasks.width())?
+        if a[0] == "encode" { encode(q, std.sys.Env.var("BBAAC_KNOBS") ?? "")? } else { decode(q)? }
+        0
+    } catch {
+        aac.Refused { why } => complain(why)
+        loud.Bad { why } => complain(why)
+        mp4.Bad { why } => complain(why)
+        std.sys.IoError { path, .. } => complain("cannot read or write $path")
+    }
+}
+
+priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bbaac: $why")
+    1
+}
+
+/// Decode a specific MP4 track, checking the caller's expected format before opening the output.
+/// Configuration 6 is only available as a floating point intermediate for downmixing.
+pub fn decode_track(path: str, track: u64, rate: u64, channels: u64, floating: bool, whole_end: bool, to: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, aac.Refused, mp4.Bad } {
+    let input = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move input)
+    let m = mp4.Movie.read(input)?
+    let s = aac.read_track_wav(m, track)?
+    if s.rate != rate || s.channels != channels || (channels == 6 && !floating) {
+        fail aac.Refused { why: "inconsistent sound settings" }
+    }
+    write_song_to(path, to, std.tasks.Tasks.width(), whole_end, floating, input, move s)?
+}
+
+priv fn write_song_to(input_path: str, output_path: str, threads: u64, whole_end: bool, floating: bool, input: std.os.Fd, move s: aac.Song) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, aac.Refused } {
+    if whole_end {
+        // Up to the end of the packet in which the sound ends.
+        for i in 0..s.pieces.len() { s.pieces[i] = (s.pieces[i].0, std.num.min((s.pieces[i].1 + aac.FRAME - 1) / aac.FRAME, s.place.len()) * aac.FRAME) }
+    }
+    // Only now, so that an input without sound costs no output that is there already.
+    if mp4.Input.of(input_path, input)?.is_at(output_path) { fail aac.Refused { why: "the input and -o are the same file" } }
+    let output = std.sys.Fs.open(output_path, .ReadWriteCreateTrunc)?
+    let why: Option<str> = .None
+    try { aac.play_all(s, input, output, threads, floating)? } catch {
+        aac.Refused { why: x } => { why = .Some(x) }
+        std.sys.IoError { .. } => { why = .Some("cannot write ${output_path}") }
+    }
+    std.sys.Fs.close_quiet(move output)
+    if why is .Some(x) {
+        // A device is no file to be removed.
+        if is_plain(output_path) { std.sys.Fs.remove(output_path) ?? () }
+        fail aac.Refused { why: x }
+    }
+}
+
+priv fn is_plain(a: str) -> bool needs { std.sys.Fs } {
+    let x = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) catch { _ => return false }
+    x.kind == .File
+}

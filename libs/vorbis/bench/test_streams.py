@@ -1,4 +1,4 @@
-"""Writes ../streams_tests.blood: small made-up streams and what libvorbis makes of them: test_streams.py REFERENCE
+"""Writes ../streams/streams.blood: small made-up streams and what libvorbis makes of them: test_streams.py REFERENCE
 The streams come from make_streams.py; the smallest one of each kind with enough sound is taken."""
 import os, subprocess, sys, tempfile
 import numpy as np
@@ -6,12 +6,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from against import ORDER
 
-out = open(HERE + "/../streams_tests.blood", "w")
+out = open(HERE + "/../streams/streams.blood", "w")
 out.write('''/// Made-up streams and some of the samples that libvorbis 1.3.7 gives for them. Written by bench/test_streams.py.
-namespace vorbis
+namespace vorbis.streams
 
 /// A stream, its channels and samples, and samples at some places: place, channel in the order of a WAV file, value.
-struct Known { bytes: Vec<u8>, channels: u64, samples: u64, values: Vec<(u64, u64, f32)> }
+pub struct Known { pub bytes: Vec<u8>, pub channels: u64, pub samples: u64, pub values: Vec<(u64, u64, f32)> }
 
 ''')
 names = []
@@ -43,7 +43,7 @@ with tempfile.TemporaryDirectory() as t:
         out.write(f"const {n}_VALUES: [(u64, u64, f32); 10] = [" + ", ".join(f"({i}, {c}, {v:.7f})" for i, c, v in at) + "]\n\n")
         names.append((n, ch, len(x)))
         print(f, size, ch, len(x))
-out.write("priv fn known(i: u64) -> Known {\n    match i {\n")
+out.write("pub fn known(i: u64) -> Known {\n    match i {\n")
 for i, (n, ch, k) in enumerate(names):
     out.write(f"        {i if i + 1 < len(names) else '_'} => Known {{ bytes: {n}[0..].to_vec(), channels: {ch}, samples: {k}, values: {n}_VALUES[0..].to_vec() }}\n")
-out.write(f"    }}\n}}\n\nconst KNOWN: u64 = {len(names)}\n")
+out.write(f"    }}\n}}\n\npub const KNOWN: u64 = {len(names)}\n")

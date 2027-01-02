@@ -1,0 +1,9 @@
+/// The command `bbmp3`.
+Package {
+    name: "mp3.cli"
+    entry: "mp3.cli.main"
+    deps: [
+        Dep { name: "mp3.tool", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+    ]
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+}

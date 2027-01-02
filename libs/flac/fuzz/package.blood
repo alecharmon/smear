@@ -1,0 +1,9 @@
+/// Fuzzer for `flac`.
+Package {
+    name: "flac.fuzz"
+    entry: "flac.fuzz.main"
+    deps: [
+        Dep { name: "flac", caps: [.Fs, .Scheduler] }
+    ]
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+}

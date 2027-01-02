@@ -1,0 +1,6 @@
+/// The bbaac command.
+namespace aac.cli
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } { aac.tool.run(std.os.args()) }
+}

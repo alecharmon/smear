@@ -2,5 +2,6 @@
 Package {
     name: "loud"
     version: "0.1.0"
-    entry: "loud.main"
+    caps: [.Fs, .Scheduler]
+    test_caps: [.Env]
 }

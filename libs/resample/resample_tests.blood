@@ -30,7 +30,7 @@ fn noisy(f: Format, frames: u64, seed: u64) -> Vec<u8> {
 }
 
 /// Converts raw samples by way of files, as the program does.
-fn converted(from: Format, to: Format, data: Vec<u8>, dither: bool, threads: u64, mirror_start: bool = false, limit: u64 = std.u64.MAX) -> Vec<u8> needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+fn converted(from: Format, to: Format, data: Vec<u8>, dither: bool, threads: u64, mirror_start: bool = false, limit: u64 = std.u64.MAX) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
     let dir = std.r#test.TempDir.new()?
     let (a, b) = ("${dir.path()}/a", "${dir.path()}/b")
     let frames = data.len() / from.frame()
@@ -61,7 +61,7 @@ fn converted(from: Format, to: Format, data: Vec<u8>, dither: bool, threads: u64
 }
 
 /// The largest difference between the converted sine and the sine itself, away from the ends of the sound.
-fn sine_error(kind: Kind, from: u64, to: u64, hz: f64) -> f64 needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+fn sine_error(kind: Kind, from: u64, to: u64, hz: f64) -> f64 needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
     let a = format(.F32, 1, from)
     let b = format(kind, 1, to)
     let frames = from / 4
@@ -86,7 +86,7 @@ const PAIRS: [(u64, u64); 18] = [
 ]
 
 test "a reflected start and an output limit preserve both ends of a cut" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let a = format(.F32, 1, 48000)
         let b = format(.S16, 1, 16000)
         let data: Vec<u8> = []
@@ -102,7 +102,7 @@ test "a reflected start and an output limit preserve both ends of a cut" {
 }
 
 test "a sine stays the same sine at the same time, in 16 bit" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         for (from, to) in PAIRS {
             let low = if from < to { from } else { to }
             // Half a step of 16 bit and a little of the filter.
@@ -112,7 +112,7 @@ test "a sine stays the same sine at the same time, in 16 bit" {
 }
 
 test "a sine stays the same sine at the same time, in 32-bit floating point" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         for (from, to) in PAIRS {
             let low = if from < to { from } else { to }
             for part in [0.02f64, 0.31, 0.44] { assert sine_error(.F32, from, to, low.to_f64() * part)? < 0.0000001 }
@@ -121,7 +121,7 @@ test "a sine stays the same sine at the same time, in 32-bit floating point" {
 }
 
 test "what the new rate cannot hold is gone" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         for (from, to) in [(48000u64, 16000u64), (44100, 16000), (192000, 16000), (192000, 8000), (96000, 44100), (48000, 47999)] {
             let hz = to.to_f64() * 0.52
             while hz < from.to_f64() * 0.499 {
@@ -174,7 +174,7 @@ test "every row passes a constant unchanged" {
 }
 
 test "the same bytes for any number of threads" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         for (kind, a, b, from, to) in [
             (Kind.S16, 2u64, 1u64, 48000u64, 16000u64), (Kind.S16, 2, 2, 44100, 48000), (Kind.S24, 6, 2, 48000, 44100), (Kind.F32, 1, 2, 16000, 48000),
             (Kind.S32, 8, 6, 192000, 8000), (Kind.S16, 3, 3, 44101, 48000), (Kind.S24, 2, 2, 8000, 192000),
@@ -192,7 +192,7 @@ test "the same bytes for any number of threads" {
 }
 
 test "very short sounds" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         for (from, to) in PAIRS {
             for frames in [0u64, 1, 2, 15, 16, 17, 97, 1000] {
                 let x = format(.S16, 2, from)
@@ -204,7 +204,7 @@ test "very short sounds" {
 }
 
 test "without a change of rate or channels every sample stays as it is" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         for kind in [Kind.S16, Kind.S24, Kind.S32, Kind.F32] {
             for channels in [1u64, 2, 5, 8] {
                 let f = format(kind, channels, 48000)
@@ -254,7 +254,7 @@ test "mixing: the gains of BS.775, lowered so that nothing can clip" {
 }
 
 test "mixing in the converter: one channel at a time" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         for (a, b) in [(2u64, 1u64), (1, 2), (6, 2), (6, 1), (8, 6), (2, 6), (3, 5)] {
             let g = mixed(a, b)?
             for kind in [Kind.S16, Kind.F32] {
@@ -272,7 +272,7 @@ test "mixing in the converter: one channel at a time" {
 }
 
 test "samples: rounding, limits, and numbers that are no sound" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let x = format(.F32, 1, 48000)
         let y = format(.S16, 1, 48000)
         let data: Vec<u8> = []
@@ -290,7 +290,7 @@ test "samples: rounding, limits, and numbers that are no sound" {
 }
 
 test "dither: triangular, without an average of its own" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let x = format(.F32, 2, 48000)
         let y = format(.S16, 2, 48000)
         let data: Vec<u8> = []
@@ -334,7 +334,7 @@ fn header(bytes: Vec<u8>) -> str needs { std.sys.Fs, std.sys.Env } fails { std.s
 }
 
 test "wav: what is written can be read" {
-    provide { std.sys.Host } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
         for kind in [Kind.S16, Kind.S24, Kind.S32, Kind.F32] {
             for channels in [1u64, 2, 3, 6, 8] {
                 for frames in [0u64, 1, 5] {
@@ -393,7 +393,7 @@ fn put_chunk(mut b: Vec<u8>, id: str, len: u32, body: [u8]) {
 }
 
 test "wav: lengths that lie" {
-    provide { std.sys.Host } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let (good, _) = new_header(format(.S16, 1, 8000), 4, false)
         let sound: [u8; 8] = [1; 8]
         let start = good[0..36].to_vec()

@@ -1,0 +1,473 @@
+/// Command-line tests for `bbmp4`.
+namespace mp4.tool
+
+/// A box around `body`.
+priv fn wrap(kind: str, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be((body.len() + 8).to_u32())
+    out.push_u32_be(mp4.tag(kind))
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+priv fn glue(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.push_bytes(p) }
+    out
+}
+
+/// Numbers of 32 bits, one after the other.
+priv fn words(list: Vec<i64>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for x in list { out.push_u32_be((x & 0xFFFF_FFFF).to_u32()) }
+    out.into_vec()
+}
+
+/// What a test track is made of. Every packet has 10 bytes.
+priv struct Sample {
+    handler: str = "vide"
+    timescale: i64 = 1000
+    entry: str = "avc1"
+    times: Vec<i64> = [0, 1, 4, 100]
+    shifts: Vec<i64> = []
+    syncs: Vec<i64> = []
+    groups: Vec<i64> = [0, 1, 1, 4, 1]
+    sizes: Vec<i64> = [0, 10, 4]
+    chunks: Vec<i64> = [0, 1, 28]
+    edits: Vec<i64> = []
+}
+
+priv fn trak(s: Sample, id: i64) -> Vec<u8> {
+    let entry = wrap(s.entry, [0u8; 78])
+    std.bytes.set_byte(mut entry, 15, 1)
+    let tables: Vec<Vec<u8>> = [
+        wrap("stsd", glue([words([0, 1]), move entry])),
+        wrap("stts", words(s.times)),
+        wrap("stsc", words(s.groups)),
+        wrap("stsz", words(s.sizes)),
+        wrap("stco", words(s.chunks)),
+    ]
+    if !s.shifts.is_empty() { tables.push(wrap("ctts", words(s.shifts))) }
+    if !s.syncs.is_empty() { tables.push(wrap("stss", words(s.syncs))) }
+    let handler = glue([words([0, 0]), std.bytes.of_str(s.handler), words([0, 0, 0, 0])])
+    let media = wrap("mdia", glue([
+        wrap("mdhd", words([0, 0, 0, s.timescale, 400, 0x55C40000])),
+        wrap("hdlr", handler),
+        wrap("minf", wrap("stbl", glue(tables))),
+    ]))
+    let header = glue([words([3, 0, 0, id, 0, 400]), Vec.filled(60, 0u8)])
+    let edits: Vec<u8> = if s.edits.is_empty() { [] } else { wrap("edts", wrap("elst", words(s.edits))) }
+    wrap("trak", glue([wrap("tkhd", header), move edits, move media]))
+}
+
+/// A file: type, 40 bytes of media data from byte 28 on, then the headers.
+priv fn whole(tracks: Vec<Vec<u8>>, more: Vec<Vec<u8>>) -> Vec<u8> {
+    let media: Vec<u8> = []
+    for i in 0..40u8 { media.push(i) }
+    let header = glue([words([0, 0, 0, 1000, 400]), Vec.filled(80, 0u8)])
+    glue([
+        wrap("ftyp", words([0x69736F6D, 512, 0x69736F6D])),
+        wrap("mdat", media),
+        wrap("moov", glue([wrap("mvhd", header), glue(tracks), glue(more)])),
+    ])
+}
+
+/// Opens `data` as a file and lists what a track shows: "dts pts size position flags".
+priv fn listing(data: Vec<u8>, track: u64) -> str needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    std.sys.Fs.write("t.mp4", data)?
+    list_file("t.mp4", track)?
+}
+
+priv fn list_file(path: str, track: u64) -> str needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let m = mp4.Movie.read(fd)?
+    let p = mp4.plan(m, track)?
+    let out = ""
+    for x in p.parts {
+        let walk = mp4.Samples.new(track)
+        let i: u64 = 0
+        while i < x.last && walk.next(m)? is .Some(s) {
+            if i >= x.first {
+                let key = if s.key { "K" } else { "-" }
+                let hidden = if x.hides(s) { "D" } else { "-" }
+                out = "$out${s.dts - p.lead + x.shift} ${s.pts + x.shift} ${s.size} ${s.pos} $key$hidden\n"
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn lines(s: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str(s) { if b == '\n' { n += 1 } }
+    n
+}
+
+/// The reason for which a file is refused; empty if it is not.
+priv fn refusal(data: Vec<u8>) -> str needs { std.sys.Fs } {
+    try {
+        let _ = listing(data, 0)?
+        ""
+    } catch {
+        mp4.Bad { why } => why.clone(),
+        std.sys.IoError { .. } => "io",
+    }
+}
+
+
+/// A file with a moof box of two packets with 4 and 6 bytes, and `media` bytes behind it.
+priv fn in_fragments(media: u64) -> Vec<u8> {
+    let empty = Sample { times: [0, 0], groups: [0, 0], sizes: [0, 0, 0], chunks: [0, 0] }
+    let extends = wrap("mvex", wrap("trex", words([0, 1, 1, 100, 10, 0x10000])))
+    let run = wrap("trun", words([0x205, 2, 88, 0, 4, 6]))
+    let start = wrap("tfdt", words([0, 500]))
+    let data = whole([trak(empty, 1)], [extends])
+    let moof = wrap("moof", wrap("traf", glue([wrap("tfhd", words([0x20000, 1])), start, run])))
+    assert moof.len() == 80
+    data.push_bytes(moof)
+    data.push_bytes(words([18, 0x6D646174]))
+    for i in 0..media { data.push((100 + i).to_u8()) }
+    data
+}
+
+/// The types of the boxes at the top level of a file.
+priv fn boxes(path: str) -> str needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let all = std.sys.Fs.read(path)?
+    let out = ""
+    let at: u64 = 0
+    while mp4.next_atom(all, mut at, all.len())? is .Some(a) { out = "$out${mp4.tag_text(a.kind)} " }
+    out
+}
+
+
+test "a cut starts at the keyframe before and keeps sound in step" {
+    let picture = Sample { syncs: [0, 2, 1, 3], sizes: [0, 5, 4] }
+    let sound = Sample { handler: "soun", entry: "Opus", sizes: [0, 5, 4], chunks: [0, 1, 48] }
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, mp4.Blocks.No } {
+        std.sys.Fs.write("in.mp4", whole([trak(picture, 1), trak(sound, 2)], []))?
+        assert run(["cut", "in.mp4", "--from", "0.25", "--to", "0.4", "-o", "out.mp4"]) == 0
+        let picture_out = list_file("out.mp4", 0)?
+        let sound_out = list_file("out.mp4", 1)?
+        // The sound has one more packet in front, which is not heard.
+        assert picture_out.starts_with("0 0 5 ")
+        assert lines(picture_out) == 2
+        assert sound_out.starts_with("-100 -100 5 ")
+        assert lines(sound_out) == 3
+        // The media data is the last thing in the file: bytes 10 to 19 and 25 to 39 of the source.
+        let all = std.sys.Fs.read("out.mp4")?
+        let tail = all.view_of()[all.len() - 25..]
+        for i in 0..25u64 { assert tail[i].to_u64() == if i < 10 { 10 + i } else { 15 + i } }
+        assert !std.sys.Fs.exists("out.mp4.part")?
+    }
+}
+
+test "the sound goes into an M4A file" {
+    let sound = Sample { handler: "soun", entry: "Opus" }
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, mp4.Blocks.No } {
+        std.sys.Fs.write("in.mp4", whole([trak(Sample {}, 1), trak(sound, 2)], []))?
+        assert run(["audio", "in.mp4", "-o", "out.m4a"]) == 0
+        let all = std.sys.Fs.read("out.m4a")?
+        assert std.bytes.load_u32_be(all, 8) == mp4.tag("M4A ")
+        assert lines(list_file("out.m4a", 0)?) == 4
+        assert run(["audio", "in.mp4", "-o", "in.mp4"]) == 1
+        std.sys.Fs.write("no_sound.mp4", whole([trak(Sample {}, 1)], []))?
+        assert run(["audio", "no_sound.mp4", "-o", "no.m4a"]) == 1
+        assert !std.sys.Fs.exists("no.m4a")?
+    }
+}
+
+test "sound packets of one byte stay so in a new file" {
+    let s = Sample { handler: "soun", entry: "ulaw", sizes: [0, 1, 4] }
+    let data = whole([trak(s, 1)], [])
+    let at: u64 = 0
+    while std.bytes.load_u32_be(data, at) != mp4.tag("ulaw") { at += 1 }
+    // QuickTime's second form of the entry, with one byte in a frame.
+    std.bytes.set_byte(mut data, at + 4 + 9, 1)
+    std.bytes.set_byte(mut data, at + 4 + 39, 1)
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, mp4.Blocks.No } {
+        std.sys.Fs.write("in.mov", data)?
+        assert run(["cut", "in.mov", "--from", "0", "--to", "9", "-o", "out.mov"]) == 0
+        let all = std.sys.Fs.read("out.mov")?
+        let place: u64 = 0
+        while std.bytes.load_u32_be(all, place) != mp4.tag("stsz") { place += 1 }
+        assert std.bytes.load_u32_be(all, place + 8) == 0
+        assert list_file("out.mov", 0)?.contains(" 1 ")
+    }
+}
+
+test "a pause of more than 32 bits stays in the edit list" {
+    let edits: Vec<i64> = [0x100_0000, 2, 1, 5, -1, -1, 0x10000, 0, 400, 0, 0, 0x10000]
+    let sound = Sample { handler: "soun", entry: "Opus", edits: move edits }
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, mp4.Blocks.No } {
+        std.sys.Fs.write("in.mp4", whole([trak(sound, 1)], []))?
+        assert run(["audio", "in.mp4", "-o", "out.m4a"]) == 0
+        assert list_file("out.m4a", 0)?.starts_with("4294967301 4294967301 10 ")
+        assert run(["cut", "in.mp4", "--from", "4294967.2", "--to", "4294967.6", "-o", "out.mp4"]) == 0
+        assert lines(list_file("out.mp4", 0)?) == 3
+    }
+}
+
+test "packets that share bytes cannot be copied" {
+    let chunks: Vec<i64> = [0, 60]
+    for _ in 0..60 { chunks.push(28) }
+    let s = Sample { times: [0, 1, 60, 100], groups: [0, 1, 1, 1, 1], sizes: [0, 40, 60], chunks: move chunks }
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, mp4.Blocks.No } {
+        std.sys.Fs.write("in.mp4", whole([trak(s, 1)], []))?
+        assert run(["cut", "in.mp4", "--from", "0", "--to", "9", "-o", "out.mp4"]) == 1
+        assert !std.sys.Fs.exists("out.mp4")?
+    }
+}
+
+test "wrong use gives status 2" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, mp4.Blocks.No } {
+        assert run([]) == 2
+        assert run(["probe"]) == 2
+        assert run(["cut", "a.mp4", "-o", "b.mp4"]) == 2
+        assert run(["probe", "missing.mp4"]) == 1
+    }
+}
+
+test "QuickTime's compressed sound is listed in packets" {
+    let s = Sample { handler: "soun", entry: "ima4", times: [0, 1, 128, 1], groups: [0, 1, 1, 128, 1], sizes: [0, 1, 128], chunks: [0, 1, 28] }
+    let data = whole([trak(s, 1)], [])
+    let at: u64 = 0
+    while std.bytes.load_u32_be(data, at) != mp4.tag("ima4") { at += 1 }
+    std.bytes.set_byte(mut data, at + 4 + 17, 1)
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, mp4.Blocks.No } {
+        assert listing(data, 0)? == "0 0 34 28 K-\n64 64 34 62 K-\n"
+        std.sys.Fs.write("in.mov", data)?
+        assert run(["cut", "in.mov", "--from", "0", "--to", "9", "-o", "out.mov"]) == 1
+    }
+}
+
+test "pack moves the headers and nothing else" {
+    let title = wrap("udta", wrap("name", words([1, 2, 3])))
+    let source = whole([trak(Sample { syncs: [0, 1, 1], edits: [0, 1, 300, 100, 0x10000] }, 1)], [move title])
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, mp4.Blocks.No } {
+        std.sys.Fs.write("in.mp4", source)?
+        let before = list_file("in.mp4", 0)?
+        assert run(["pack", "in.mp4", "-o", "out.mp4"]) == 0
+        assert boxes("out.mp4")? == "ftyp moov mdat "
+        let all = std.sys.Fs.read("out.mp4")?
+        assert all.len() == source.len()
+        // The media data is at the end now: 40 bytes that count up from 0.
+        for i in 0..40u64 { assert all[all.len() - 40 + i].to_u64() == i }
+        let moved = all.len() - 40 - 28
+        assert list_file("out.mp4", 0)? == before.replace(" 28 ", " ${28 + moved} ").replace(" 38 ", " ${38 + moved} ").replace(" 48 ", " ${48 + moved} ").replace(" 58 ", " ${58 + moved} ")
+        // A second time nothing changes.
+        assert run(["pack", "out.mp4", "-o", "again.mp4"]) == 0
+        assert std.sys.Fs.read("again.mp4")? == all
+        assert run(["pack", "in.mp4", "-o", "in.mp4"]) == 1
+        assert std.sys.Fs.read("in.mp4")? == source
+    }
+}
+
+test "pack refuses files with places that it does not know" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, mp4.Blocks.No } {
+        let items = whole([trak(Sample {}, 1)], [])
+        items.push_bytes(wrap("meta", glue([words([0]), wrap("hdlr", words([0, 0])), wrap("iloc", words([0, 0]))])))
+        std.sys.Fs.write("items.mp4", items)?
+        assert run(["pack", "items.mp4", "-o", "out.mp4"]) == 1
+        std.sys.Fs.write("inside.mp4", whole([trak(Sample {}, 1)], [wrap("meta", wrap("iloc", words([0, 0])))]))?
+        assert run(["pack", "inside.mp4", "-o", "out.mp4"]) == 1
+        std.sys.Fs.write("secret.mp4", whole([trak(Sample { entry: "encv" }, 1)], []))?
+        assert run(["pack", "secret.mp4", "-o", "out.mp4"]) == 1
+        // The last packet ends inside the moov box, which moves away.
+        std.sys.Fs.write("over.mp4", whole([trak(Sample { chunks: [0, 1, 30] }, 1)], []))?
+        assert run(["pack", "over.mp4", "-o", "out.mp4"]) == 1
+        assert !std.sys.Fs.exists("out.mp4")?
+    }
+}
+
+test "pack makes an ordinary file from fragments" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, mp4.Blocks.No } {
+        std.sys.Fs.write("in.mp4", in_fragments(10))?
+        assert list_file("in.mp4", 0)?.starts_with("500 500 4 ")
+        assert run(["pack", "in.mp4", "-o", "out.mp4"]) == 0
+        assert boxes("out.mp4")? == "ftyp moov mdat "
+        // The recording began at 500; the new file begins at zero.
+        let packed = list_file("out.mp4", 0)?
+        assert packed.starts_with("0 0 4 ")
+        assert packed.contains("\n100 100 6 ")
+        let all = std.sys.Fs.read("out.mp4")?
+        assert all[all.len() - 10] == 100
+        assert all[all.len() - 1] == 109
+        // The first packet of the file that was cut off is saved.
+        std.sys.Fs.write("short.mp4", in_fragments(9))?
+        assert run(["pack", "short.mp4", "-o", "saved.mp4"]) == 0
+        assert lines(list_file("saved.mp4", 0)?) == 1
+        std.sys.Fs.write("nothing.mp4", in_fragments(3))?
+        assert run(["pack", "nothing.mp4", "-o", "none.mp4"]) == 1
+        assert !std.sys.Fs.exists("none.mp4")?
+    }
+}
+
+test "pack keeps every edit of a file that was cut off" {
+    // Shown: a pause of 100, then the packets from 100 to 300, then from 0 to 100.
+    let edits: Vec<i64> = [0, 3, 100, -1, 0x10000, 200, 100, 0x10000, 100, 0, 0x10000]
+    let s = Sample { groups: [0, 1, 1, 1, 1], chunks: [0, 4, 28, 38, 48, 4_000_000], edits: move edits }
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, mp4.Blocks.No } {
+        std.sys.Fs.write("in.mp4", whole([trak(s, 1)], []))?
+        assert run(["pack", "in.mp4", "-o", "out.mp4"]) == 0
+        let fd = std.sys.Fs.open("out.mp4", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let m = mp4.Movie.read(fd)?
+        assert !m.incomplete
+        let shown = ["${e.length} ${e.start}" for e in m.tracks[0].edits]
+        assert m.timescale == 10_000
+        assert shown == ["1000 -1", "2000 100", "1000 0"]
+    }
+}
+
+test "joined files follow each other without a gap or an overlap" {
+    // Pictures of 100 ticks. The sound is 20 longer, and its first packet warms the decoder up.
+    let picture = Sample { syncs: [0, 1, 1], shifts: [0, 3, 1, 100, 1, 200, 2, 50] }
+    let sound = Sample { handler: "soun", entry: "Opus", times: [0, 1, 4, 140], edits: [0, 1, 420, 140, 0x10000] }
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, mp4.Blocks.No } {
+        std.sys.Fs.write("a.mp4", whole([trak(picture, 1), trak(sound, 2)], []))?
+        assert run(["join", "a.mp4", "a.mp4", "a.mp4", "-o", "out.mp4"]) == 0
+        let pictures = [x.split(" ")[1].clone() for x in list_file("out.mp4", 0)?.trim().lines()]
+        assert pictures == ["100", "300", "250", "350", "550", "750", "700", "800", "1000", "1200", "1150", "1250"]
+        let sounds = [x.split(" ")[1].clone() for x in list_file("out.mp4", 1)?.trim().lines()]
+        // The packet for the decoder has the last tick before the sound of its file.
+        assert sounds == ["-140", "0", "140", "280", "449", "450", "590", "730", "899", "900", "1040", "1180"]
+        assert boxes("out.mp4")? == "ftyp moov mdat "
+        assert std.sys.Fs.read("out.mp4")?.len() > 240
+    }
+}
+
+test "hidden pictures of a later file take no time" {
+    let s = Sample { syncs: [0, 1, 1], edits: [0, 1, 200, 200, 0x10000] }
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, mp4.Blocks.No } {
+        std.sys.Fs.write("a.mp4", whole([trak(s, 1)], []))?
+        assert run(["join", "a.mp4", "a.mp4", "-o", "out.mp4"]) == 0
+        // Two files of 0.2 s in ticks of a millionth: the hidden ones are at the end of the first.
+        let times = [x.split(" ")[1].clone() for x in list_file("out.mp4", 0)?.trim().lines()]
+        assert times == ["-200000", "-100000", "0", "100000", "199998", "199999", "200000", "300000"]
+    }
+}
+
+test "files that do not fit are refused with the difference" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, mp4.Blocks.No } {
+        let picture = whole([trak(Sample {}, 1)], [])
+        std.sys.Fs.write("a.mp4", picture)?
+        std.sys.Fs.write("both.mp4", whole([trak(Sample {}, 1), trak(Sample { handler: "soun", entry: "Opus" }, 2)], []))?
+        std.sys.Fs.write("hevc.mp4", whole([trak(Sample { entry: "hvc1" }, 1)], []))?
+        let turned = picture.clone()
+        let at: u64 = 0
+        while std.bytes.load_u32_be(turned, at) != mp4.tag("tkhd") { at += 1 }
+        std.bytes.set_byte(mut turned, at + 4 + 40, 1)
+        std.sys.Fs.write("turned.mp4", turned)?
+        let other = picture.clone()
+        while std.bytes.load_u32_be(other, at) != mp4.tag("avc1") { at += 1 }
+        std.bytes.set_byte(mut other, at + 4 + 25, 9)
+        std.sys.Fs.write("other.mp4", other)?
+        let cases = [
+            ("both.mp4", "both.mp4 has more sound tracks than a.mp4"),
+            ("hevc.mp4", "hevc.mp4: it does not fit to a.mp4: the picture is hevc and not h264"),
+            ("turned.mp4", "turned.mp4: it does not fit to a.mp4: the picture is turned or mirrored in another way"),
+            ("other.mp4", "other.mp4: it does not fit to a.mp4: the picture has 9x0 pixels and not 0x0"),
+        ]
+        for c in cases {
+            let why = try {
+                let _ = mp4.join(["a.mp4", c.0.clone()])?
+                ""
+            } catch {
+                mp4.Bad { why } => why.clone(),
+                std.sys.IoError { .. } => "io",
+            }
+            assert why == c.1
+        }
+        assert run(["join", "a.mp4", "both.mp4", "-o", "out.mp4"]) == 1
+        assert run(["join", "a.mp4", "a.mp4", "-o", "a.mp4"]) == 1
+        assert std.sys.Fs.read("a.mp4")? == picture
+        assert run(["join", "a.mp4", "-o", "out.mp4"]) == 2
+        assert !std.sys.Fs.exists("out.mp4")?
+    }
+}
+
+test "cut and audio use what a file that was cut off still has" {
+    let sound = Sample { handler: "soun", entry: "Opus", groups: [0, 1, 1, 1, 1], chunks: [0, 4, 28, 38, 48, 4_000_000], edits: [0, 1, 400, 0, 0x10000] }
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, mp4.Blocks.No } {
+        std.sys.Fs.write("in.mp4", whole([trak(sound, 1)], []))?
+        assert run(["probe", "in.mp4", "--packets"]) == 0
+        assert run(["audio", "in.mp4", "-o", "out.m4a"]) == 0
+        assert lines(list_file("out.m4a", 0)?) == 3
+        assert run(["cut", "in.mp4", "--from", "0.1", "--to", "9", "-o", "out.mp4"]) == 0
+        assert lines(list_file("out.mp4", 0)?) == 2
+    }
+}
+
+test "pack in place refuses invalid flags and unsupported files" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, mp4.Blocks.No } {
+        let source = whole([trak(Sample { syncs: [0, 1, 1] }, 1)], [])
+        std.sys.Fs.write("a.mp4", source)?
+        assert run(["pack", "a.mp4", "--in-place"]) == 1
+        assert run(["pack", "a.mp4", "--in-place", "-o", "b.mp4"]) == 2
+        assert run(["pack", "--in-place"]) == 2
+        assert std.sys.Fs.read("a.mp4")? == source
+        std.sys.Fs.write("b.mp4", in_fragments(40))?
+        assert run(["pack", "b.mp4", "--in-place"]) == 1
+    }
+}
+
+/// A sound file with six packets of 100 samples and the item.
+priv fn with_item(text: str, picture: bool, move edits: Vec<i64>) -> Vec<u8> {
+    let item = glue([wrap("mean", glue([words([0]), std.bytes.of_str("com.apple.iTunes")])), wrap("name", glue([words([0]), std.bytes.of_str("iTunSMPB")])), wrap("data", glue([words([1, 0]), std.bytes.of_str(text)]))])
+    let user = wrap("udta", wrap("meta", glue([words([0]), wrap("ilst", wrap("----", item))])))
+    let sound = Sample { handler: "soun", entry: "mp4a", sizes: [0, 5, 6], chunks: [0, 1, 28], groups: [0, 1, 1, 6, 1], times: [0, 1, 6, 100], edits }
+    whole(if picture { [trak(sound, 1), trak(Sample {}, 2)] } else { [trak(sound, 1)] }, [move user])
+}
+
+/// From and to of what the first track of a file plays, in its samples, and how many packets it has.
+priv fn played(path: str) -> (i64, i64, u64) needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let m = mp4.Movie.read(fd)?
+    let p = mp4.plan(m, 0)?
+    (p.parts[0].from, std.num.min(p.parts[0].to, 9999), mp4.count(m, 0))
+}
+
+test "cut, audio and join write the item as an edit list, and pack keeps it" {
+    // Six packets of 100 samples: 250 of delay, 300 of sound, 50 of padding.
+    let text = " 00000000 000000FA 00000032 000000000000012C 00000000"
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, mp4.Blocks.No } {
+        std.sys.Fs.write("in.m4a", with_item(text, false, []))?
+        assert run(["audio", "in.m4a", "-o", "a.m4a"]) == 0
+        assert played("a.m4a")? == (250, 550, 6)
+        // The packet with the first sound that is heard, and the one before it for the decoder.
+        assert run(["cut", "in.m4a", "--from", "0", "--to", "9", "-o", "c.m4a"]) == 0
+        assert played("c.m4a")? == (150, 450, 5)
+        assert run(["cut", "in.m4a", "--from", "0", "--to", "0.1", "-o", "s.m4a"]) == 0
+        assert played("s.m4a")? == (150, 250, 3)
+        assert run(["join", "in.m4a", "in.m4a", "-o", "j.m4a"]) == 0
+        assert played("j.m4a")? == (250, 850, 12)
+        assert run(["pack", "in.m4a", "-o", "p.m4a"]) == 0
+        assert played("p.m4a")? == (-4 * mp4.TIME_LIMIT, 9999, 6)
+        let fd = std.sys.Fs.open("p.m4a", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        assert mp4.find_gapless(mp4.Movie.read(fd)?) == .Some(mp4.Gapless { delay: 250, padding: 50, length: 300 })
+    }
+}
+
+test "the item is left aside where something else decides" {
+    let text = " 00000000 000000FA 00000032 000000000000012C 00000000"
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, mp4.Blocks.No } {
+        // An edit list with another start; one that plays everything does not know of the delay.
+        std.sys.Fs.write("in.m4a", with_item(text, false, [0, 1, 400, 100, 0x10000]))?
+        assert run(["audio", "in.m4a", "-o", "a.m4a"]) == 0
+        assert played("a.m4a")? == (100, 500, 6)
+        std.sys.Fs.write("in.m4a", with_item(text, false, [0, 1, 600, 0, 0x10000]))?
+        assert run(["audio", "in.m4a", "-o", "a.m4a"]) == 0
+        assert played("a.m4a")? == (250, 550, 6)
+        // A picture beside the sound, and numbers that are not those of this file.
+        std.sys.Fs.write("in.m4a", with_item(text, true, []))?
+        assert run(["audio", "in.m4a", "-o", "a.m4a"]) == 0
+        assert played("a.m4a")? == (0, 600, 6)
+        std.sys.Fs.write("in.m4a", with_item(" 0 FA 0 FFFFFFFFFFFFFFFF", false, []))?
+        assert run(["audio", "in.m4a", "-o", "a.m4a"]) == 0
+        assert played("a.m4a")? == (0, 600, 6)
+    }
+}

@@ -188,7 +188,7 @@ test "what is kept of a silence" {
 }
 
 test "unchanged sound stays as it is, and gaps are silent" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let (a, b) = (noisy(200000, 32767, 1), noisy(50001, 32767, 2))
         let (out, d) = made(1, [a.clone(), b.clone()], 3) { w, _ => try laid(w, [0, 250000], 1.0, .Limit) }?
         let y = read_small(out)
@@ -200,7 +200,7 @@ test "unchanged sound stays as it is, and gaps are silent" {
 }
 
 test "sums are exact, also where three sounds overlap" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let (a, b, c) = (noisy(400002, 9000, 3), noisy(300000, 9000, 4), noisy(4, 9000, 5))
         let (out, d) = made(2, [a.clone(), b.clone(), c.clone()], 4) { w, _ => try laid(w, [0, 100000, 150000], 1.0, .Limit) }?
         let y = read_small(out)
@@ -213,7 +213,7 @@ test "sums are exact, also where three sounds overlap" {
 }
 
 test "the limiter keeps full scale for any number of threads, or the peaks are counted" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let a = noisy(1200000, 12000, 6)
         // Peaks at the start, at the end and at the edge of a block.
         for i in [0u64, 1, 262143, 262144, 700000, 1199999] { a[i] = 32767 }
@@ -251,7 +251,7 @@ fn ducking(w: Vec<resample.Wav>) -> Plan fails { resample.Bad } {
 }
 
 test "music goes down while the first sound is loud" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         // Loud from 2 s to 3 s.
         let voice: Vec<i32> = Vec.filled(480000, 0)
         for i in 96000..144000u64 { voice[i] = if i % 2 == 0 { 8000 } else { -8000 } }
@@ -281,7 +281,7 @@ fn searched(w: Vec<resample.Wav>, file: std.os.Fd, level: f64) -> Plan needs { s
 }
 
 test "both ends of a file are found, and all of its silences" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let x: Vec<i32> = Vec.filled(2000000, 3)
         for i in 700001..1200000u64 { x[i] = 5000 }
         for i in 900000..1000000u64 { x[i] = -4 }

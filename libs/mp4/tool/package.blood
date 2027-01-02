@@ -1,0 +1,8 @@
+/// Shared command logic of `bbmp4`, separate from the library so projects that fetch `mp4` do not need `.Stdio`.
+Package {
+    name: "mp4.tool"
+    deps: [
+        Dep { name: "mp4", caps: [.Fs, .Scheduler] }
+    ]
+    caps: [.Fs, .Stdio, .Scheduler]
+}

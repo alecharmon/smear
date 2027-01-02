@@ -239,12 +239,12 @@ priv fn check_moved(path: str, before: str, names: str) needs { std.sys.Fs } fai
 }
 
 test "pack in place puts the headers in front in the same file" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, Pretend(std.sync.Atomic.new(0u64), 0) } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, Pretend(std.sync.Atomic.new(0u64), 0) } {
         let tails: Vec<Vec<u8>> = [Vec.new<u8>(), wrap("skip", words([1, 2, 3]))]
         for tail in tails {
             std.sys.Fs.write("a.mp4", headers_last(tail))?
             let before = list_file("a.mp4", 0)?
-            assert mp4.tool.run(["pack", "a.mp4", "--in-place"]) == 0
+            assert pack_in_place("a.mp4")? == .Done
             check_moved("a.mp4", before, if tail.is_empty() { "ftyp moov free mdat " } else { "ftyp moov free mdat free skip " })?
             let done = std.sys.Fs.read("a.mp4")?
             assert pack_in_place("a.mp4")? == .Already
@@ -296,17 +296,15 @@ priv fn refused(path: str) -> bool needs { std.sys.Fs, Blocks } {
 }
 
 test "pack in place leaves a file alone that it cannot change" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, Blocks.No } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, Blocks.No } {
         let source = headers_last([])
         std.sys.Fs.write("a.mp4", source)?
-        assert mp4.tool.run(["pack", "a.mp4", "--in-place"]) == 1
-        assert mp4.tool.run(["pack", "a.mp4", "--in-place", "-o", "b.mp4"]) == 2
-        assert mp4.tool.run(["pack", "--in-place"]) == 2
+        assert refused("a.mp4")
         assert std.sys.Fs.read("a.mp4")? == source
         assert !std.sys.Fs.exists("a.mp4$NOTE_NAME")?
         // Fragments and files that were cut off need new tables.
         std.sys.Fs.write("b.mp4", in_fragments(40))?
-        assert mp4.tool.run(["pack", "b.mp4", "--in-place"]) == 1
+        assert refused("b.mp4")
     }
     provide { std.sys.MemFs, Pretend(std.sync.Atomic.new(0u64), 0) } {
         let source = headers_last([])

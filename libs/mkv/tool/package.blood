@@ -1,0 +1,9 @@
+/// Shared command logic of `bbmkv`, separate from the library so projects that fetch `mkv` do not need `.Stdio`.
+Package {
+    name: "mkv.tool"
+    deps: [
+        Dep { name: "mkv", caps: [.Fs, .Scheduler] }
+        Dep { name: "mp4", caps: [.Fs, .Scheduler] }
+    ]
+    caps: [.Fs, .Stdio, .Scheduler]
+}

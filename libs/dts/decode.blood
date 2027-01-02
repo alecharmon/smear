@@ -1,0 +1,103 @@
+namespace dts
+
+pub struct Asked { input: str, output: str, kind: resample.Kind, threads: u64, stereo: bool, extensions: bool, cut: Option<u64> }
+
+/// Whether it is a file and not, say, /dev/null.
+priv fn is_plain(a: str) -> bool needs { std.sys.Fs } {
+    let x = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) catch { _ => return false }
+    x.kind == .File
+}
+
+priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let x = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) catch { _ => return false }
+    let y = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b)) catch { _ => return false }
+    x.inode == y.inode && x.dev == y.dev
+}
+
+/// The frames of any file that is understood.
+pub fn read_source(fd: std.os.Fd) -> Source needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    let b = std.bytes.Bytes.new()
+    read_more(fd, 0, 12, mut b)?
+    let d = b.view_of()
+    if d.len() >= 4 && std.bytes.load_u32_be(d, 0) == 0x1A45DFA3 { return read_matroska(fd)? }
+    if d.len() >= 8 {
+        for name in ["ftyp", "moov", "wide", "mdat", "skip", "free"] { if std.bytes.load_u32_be(d, 4) == mp4.tag(name) { return read_movie(fd)? } }
+    }
+    read_raw(fd)?
+}
+
+/// Decodes everything in `s` to WAV; returns the line to print.
+priv fn write_wav(q: Asked, move s: Source, input: std.os.Fd, output: std.os.Fd) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+    let h = s.head
+    let plain = s.plain.clone()
+    let out = resample.Format { kind: q.kind, channels: plain.len(), rate: s.rate, mask: s.mask }
+    let mix: Vec<f32> = []
+    if q.stereo && plain.len() != 2 {
+        out.channels = 2
+        out.mask = 0x3
+        let g = resample.gains(s.mask, plain.len(), out.mask, 2) catch { resample.Bad { why } => fail Bad { why } }
+        mix = Vec.filled(2 * SOURCES, 0.0)
+        for c in 0..2u64 { for k in 0..plain.len() { mix[c * SOURCES + plain[k]] = g[c * plain.len() + k].to_f32() } }
+    }
+    let line = "{\"container\":\"${s.kind}\",\"packing\":\"${h.packing.name()}\",\"decoded\":\"${s.layer.name()}\",\"rate\":${s.rate},\"coded_channels\":${plain.len()},\"channels\":${out.channels},\"frames\":${s.frames.len()},\"junk_bytes\":${s.junk}"
+    if !s.seen.is_empty() { line = "$line,\"extensions\":\"${s.seen}\"" }
+    if !s.left.is_empty() { line = "$line,\"left_out\":\"${s.left}\"" }
+    let t = Tables.new()
+    let all = s.steps * s.per
+    let heard = std.num.min(s.heard ?? all, all - std.num.min(s.skip, all))
+    let (head, tail) = resample.new_header(out, heard, false)
+    std.sys.Fs.write_all(output, head)?
+    let j = Job.new(move s, out, mix, plain, head.len(), q.cut)
+    let workers: Vec<Worker> = []
+    for _ in 0..std.num.min(q.threads, std.num.max(j.blocks.len(), 1)) { workers.push(Worker.new(j.source)) }
+    let o = j.run(t, input, output, mut workers)?
+    if !tail.is_empty() { let _ = std.sys.Fs.write_at(output, head.len() + heard * out.frame(), tail)? }
+    let note = if o.why.is_empty() { "" } else { ",\"why\":\"${o.why}\"" }
+    "$line,\"samples\":$heard,\"bad_frames\":${o.bad},\"bad_extensions\":${o.lacking}$note,\"blocks\":${j.blocks.len()},\"blocks_compared\":${o.waited},\"blocks_again\":${o.again}}\n"
+}
+
+pub fn Layer.name(l: Layer) -> str {
+    match l {
+        .Core => "core"
+        .Xch => "core and XCH"
+        .Xxch => "core and XXCH"
+        .X96 => "core and X96"
+        .Lossless => "lossless"
+    }
+}
+
+/// Does what was asked for; returns the line to print.
+pub fn decode(q: Asked) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+    if same_file(q.input, q.output) { fail Bad { why: "the input and -o are the same file" } }
+    let input = std.sys.Fs.open(q.input, .Read)?
+    // An input of the wrong kind must not cost an output that is there already.
+    let found: Result<Source, Bad> = try {
+        let s = read_source(input)?
+        s.choose(input, q.extensions)?
+        .Ok(move s)
+    } catch {
+        Bad { why } => .Err(Bad { why })
+        std.sys.IoError { .. } => .Err(Bad { why: "cannot read ${q.input}" })
+    }
+    let s = match move found {
+        .Ok(x) => move x
+        .Err(e) => {
+            std.sys.Fs.close(move input) ?? ()
+            fail e
+        }
+    }
+    let output = std.sys.Fs.open(q.output, .ReadWriteCreateTrunc) catch {
+        e => {
+            std.sys.Fs.close(move input) ?? ()
+            fail e
+        }
+    }
+    let done: Result<str, Bad> = try { .Ok(write_wav(q, move s, input, output)?) } catch {
+        Bad { why } => .Err(Bad { why })
+        std.sys.IoError { .. } => .Err(Bad { why: "cannot read ${q.input} or write ${q.output}" })
+    }
+    std.sys.Fs.close(move input) ?? ()
+    std.sys.Fs.close(move output) ?? ()
+    if done.is_err() && is_plain(q.output) { std.sys.Fs.remove(q.output) ?? () }
+    done?
+}

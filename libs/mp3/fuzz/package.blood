@@ -1,0 +1,10 @@
+/// Fuzzer for `mp3`.
+Package {
+    name: "mp3.fuzz"
+    entry: "mp3.fuzz.main"
+    deps: [
+        Dep { name: "mp3", caps: [.Fs, .Scheduler] }
+        Dep { name: "mp3.tool", caps: [.Fs, .Stdio, .Scheduler] }
+    ]
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+}

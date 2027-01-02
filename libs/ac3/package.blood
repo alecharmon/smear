@@ -2,10 +2,9 @@
 Package {
     name: "ac3"
     version: "0.1.0"
-    entry: "ac3.main"
+    caps: [.Fs, .Scheduler]
     deps: [
-        Dep { name: "loud", caps: [.Fs, .Stdio, .Env] },
-        Dep { name: "mkv", caps: [.Fs, .Stdio, .Env, .Scheduler] },
-        Dep { name: "mp4", caps: [.Fs, .Stdio, .Env, .Scheduler] },
+        Dep { name: "mkv", caps: [.Fs, .Scheduler] },
+        Dep { name: "mp4", caps: [.Fs, .Scheduler] },
     ]
 }

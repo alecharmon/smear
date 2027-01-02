@@ -1,0 +1,11 @@
+/// Fuzzer for `aac`.
+Package {
+    name: "aac.fuzz"
+    entry: "aac.fuzz.main"
+    deps: [
+        Dep { name: "aac", caps: [.Fs, .Scheduler] }
+        Dep { name: "aac.tool", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "mp4", caps: [.Fs, .Scheduler] }
+    ]
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+}

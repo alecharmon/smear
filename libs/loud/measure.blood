@@ -209,7 +209,7 @@ priv fn file_block(p: Plan, fd: std.os.Fd, data_at: u64, frames: u64, k: u64, to
 /// Floating-point samples can hold any number. 180 dB over full scale is no sound, and sums of such samples overflow.
 const HIGHEST: f64 = 1.0e9
 
-priv fn believable(move ticks: Vec<f64>, peak: f64) -> Sound fails { Bad } {
+pub fn believable(move ticks: Vec<f64>, peak: f64) -> Sound fails { Bad } {
     let fine = peak <= HIGHEST
     for e in ticks { if !(e <= HIGHEST * HIGHEST * 16.0) { fine = false } }
     if !fine { fail Bad { why: "samples go beyond 180 dB over full scale; this is probably no sound in 32 bit floating point" } }
@@ -233,48 +233,5 @@ pub fn measure_file(p: Plan, fd: std.os.Fd, data_at: u64, frames: u64, mut worke
     first_fault(workers)?
     let ticks: Vec<f64> = []
     gather(mut workers, blocks, mut ticks)
-    believable(move ticks, std.f32.from_bits(top.load(.Relaxed)).to_f64())?
-}
-
-/// Measures raw samples from standard input. Some blocks for each thread are read, then measured, and so on.
-pub fn measure_stream(p: Plan, mut workers: Vec<Worker>) -> Sound needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
-    let size = p.f.frame()
-    let group = workers.len()
-    let want = (group * p.block() + p.lead() + AFTER) * size
-    let buf = std.bytes.Bytes.with_capacity(want)
-    let ticks: Vec<f64> = []
-    let top = std.sync.Atomic.new(0u32)
-    let base: u64 = 0
-    let start: u64 = 0
-    let over = false
-    while !over {
-        while buf.len() < want {
-            if std.sys.Stdio.read_in_max(mut buf, want - buf.len())? == 0 {
-                over = true
-                break
-            }
-        }
-        let end = base + buf.len() / size
-        if end <= start { break }
-        let ready = blocks_in(p, end - start)
-        if !over { ready = group }
-        let next = std.sync.Atomic.new(0u64)
-        let s = part(p.f, buf.view_of(), base)
-        std.tasks.par_for_chunks_mut(mut workers, 1) { _, w =>
-            loop {
-                let k = next.fetch_add(1, .Relaxed)
-                if k >= ready { break }
-                let ticks = measure_block(p, s, start + k * p.block(), mut w[0].lanes, mut w[0].line, top)
-                w[0].blocks.push(k)
-                w[0].ticks.push(move ticks)
-            }
-        }
-        gather(mut workers, ready, mut ticks)
-        start += ready * p.block()
-        if over { break }
-        let keep = start - p.lead()
-        buf.consume((keep - base) * size)
-        base = keep
-    }
     believable(move ticks, std.f32.from_bits(top.load(.Relaxed)).to_f64())?
 }

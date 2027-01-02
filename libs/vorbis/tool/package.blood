@@ -1,0 +1,12 @@
+/// Shared command logic of `bbvorbis`, separate from the library so projects that fetch `vorbis` do not need `.Stdio`.
+Package {
+    name: "vorbis.tool"
+    deps: [
+        Dep { name: "vorbis", caps: [.Fs, .Scheduler] }
+        Dep { name: "resample", caps: [.Fs, .Scheduler] }
+    ]
+    caps: [.Fs, .Stdio, .Scheduler]
+    test_deps: [
+        Dep { name: "vorbis.streams", caps: [] }
+    ]
+}
