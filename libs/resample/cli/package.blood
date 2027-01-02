@@ -1,9 +1,9 @@
-// FORK PATCH: #6. The command is a package of its own, so that a project that fetches the library does not check it.
+/// The command `bbresample`.
 Package {
     name: "resample.cli"
     entry: "resample.cli.main"
     deps: [
-        Dep { name: "resample", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "resample", caps: [.Fs, .Scheduler] }
     ]
     caps: [.Fs, .Stdio, .Env, .Scheduler]
 }

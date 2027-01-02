@@ -7,6 +7,6 @@ Package {
         Dep { name: "mkv", caps: [.Fs, .Stdio, .Env, .Scheduler] },
         Dep { name: "mp4", caps: [.Fs, .Stdio, .Env, .Scheduler] },
         Dep { name: "opus", caps: [.Fs, .Stdio, .Env, .Scheduler] },
-        Dep { name: "resample", caps: [.Fs, .Stdio, .Env, .Scheduler] },
+        Dep { name: "resample", caps: [.Fs, .Scheduler] },
     ]
 }

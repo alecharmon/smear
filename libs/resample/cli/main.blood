@@ -1,6 +1,261 @@
-/// The bbresample command.
 namespace resample.cli
 
-pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } { resample.command_line(std.os.args()) }
+const USAGE: str = """
+    bbresample [--rate HZ] [--channels N] [--format KIND] [--dither] IN.wav -o OUT.wav
+    bbresample --in-rate HZ --in-channels N --in-format KIND [the same options] - -o OUT.wav
+
+    Changes the sample rate, the number of channels and the format of the samples. What is not asked for stays as it is.
+    With - it reads raw samples from standard input, for example from ffmpeg.
+
+      --rate HZ        frames per second of the output, 8000 to 192000
+      --channels N     channels of the output, 1 to 8
+      --format KIND    samples of the output: s16, s24, s32 or f32
+      --dither         adds triangular noise of one step before rounding to s16, s24 or s32
+      -o FILE          the WAV to write
+
+      --in-rate HZ, --in-channels N, --in-format KIND
+                       what the raw samples are (little endian)
+
+      --threads N      threads (default and maximum: the number of processors)
+    """
+
+priv struct Asked {
+    input: str,
+    output: str,
+    rate: u64,
+    channels: u64,
+    kind: Option<resample.Kind>,
+    in_rate: u64,
+    in_channels: u64,
+    in_kind: Option<resample.Kind>,
+    dither: bool,
+    threads: u64,
+}
+
+priv fn whole_number(flag: str, v: str, lo: u64, hi: u64) -> u64 fails { resample.Bad } {
+    let n = std.num.parse_u64(v) catch { _ => fail resample.Bad { why: "$flag needs a whole number, not '$v'" } }
+    if n < lo || n > hi { fail resample.Bad { why: "$flag must be from $lo to $hi" } }
+    n
+}
+
+priv fn kind_of(flag: str, v: str) -> resample.Kind fails { resample.Bad } {
+    if v == "s16" { .S16 } else if v == "s24" { .S24 } else if v == "s32" { .S32 } else if v == "f32" { .F32 } else {
+        fail resample.Bad { why: "$flag is s16, s24, s32 or f32" }
+    }
+}
+
+priv fn read_flags(a: Vec<str>, width: u64) -> Asked fails { resample.Bad } {
+    let q = Asked { input: "", output: "", rate: 0, channels: 0, kind: .None, in_rate: 0, in_channels: 0, in_kind: .None, dither: false, threads: width }
+    let i: u64 = 0
+    while i < a.len() {
+        let f = a[i].clone()
+        i += 1
+        if !f.starts_with("-") || f == "-" {
+            if !q.input.is_empty() { fail resample.Bad { why: "more than one input: '${q.input}' and '$f'" } }
+            if f.is_empty() { fail resample.Bad { why: "the name of the input is empty" } }
+            q.input = move f
+            continue
+        }
+        if f == "--dither" {
+            q.dither = true
+            continue
+        }
+        if i >= a.len() { fail resample.Bad { why: "$f needs a value, or is not an option" } }
+        let v = a[i].clone()
+        i += 1
+        if f == "-o" {
+            q.output = move v
+        } else if f == "--rate" {
+            q.rate = whole_number(f, v, resample.MIN_RATE, resample.MAX_RATE)?
+        } else if f == "--channels" {
+            q.channels = whole_number(f, v, 1, resample.MAX_CHANNELS)?
+        } else if f == "--format" {
+            q.kind = .Some(kind_of(f, v)?)
+        } else if f == "--in-rate" {
+            q.in_rate = whole_number(f, v, resample.MIN_RATE, resample.MAX_RATE)?
+        } else if f == "--in-channels" {
+            q.in_channels = whole_number(f, v, 1, resample.MAX_CHANNELS)?
+        } else if f == "--in-format" {
+            q.in_kind = .Some(kind_of(f, v)?)
+        } else if f == "--threads" {
+            let n = whole_number(f, v, 1, 4096)?
+            q.threads = if n < width { n } else { width }
+        } else {
+            fail resample.Bad { why: "unknown option $f" }
+        }
+    }
+    if q.input.is_empty() { fail resample.Bad { why: "no input" } }
+    if q.output.is_empty() { fail resample.Bad { why: "no output; name it with -o" } }
+    q
+}
+
+/// The format of the output.
+priv fn wanted(q: Asked, from: resample.Format) -> resample.Format {
+    let channels = if q.channels == 0 { from.channels } else { q.channels }
+    resample.Format {
+        kind: q.kind ?? from.kind,
+        channels,
+        rate: if q.rate == 0 { from.rate } else { q.rate },
+        mask: if channels == from.channels { from.mask } else { resample.usual_mask(channels) },
+    }
+}
+
+/// Whether it is a file and not, say, /dev/null.
+priv fn is_plain(a: str) -> bool needs { std.sys.Fs } {
+    let x = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) catch { _ => return false }
+    x.kind == .File
+}
+
+priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let x = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) catch { _ => return false }
+    let y = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b)) catch { _ => return false }
+    x.inode == y.inode && x.dev == y.dev
+}
+
+/// Closes the output, and removes it when the work on it has failed.
+priv fn finish(path: str, move output: std.os.Fd, move done: Result<u64, resample.Bad>) -> u64 needs { std.sys.Fs } fails { resample.Bad } {
+    let r = move done
+    std.sys.Fs.close(move output) catch { std.sys.IoError { .. } => r = .Err(resample.Bad { why: "cannot write $path" }) }
+    if r.is_err() && is_plain(path) { std.sys.Fs.remove(path) ?? () }
+    r?
+}
+
+priv fn fill_from_file(p: resample.Plan, input: std.os.Fd, w: resample.Wav, output: std.os.Fd, threads: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, resample.Bad } {
+    let (head, tail) = resample.new_header(p.to, p.shape.count(w.frames), false)
+    std.sys.Fs.write_all(output, head)?
+    let workers = resample.make_workers(p, threads)
+    let n = resample.convert_file(p, input, w, output, head.len(), mut workers)?
+    if !tail.is_empty() { let _ = std.sys.Fs.write_at(output, head.len() + n * p.to.frame(), tail)? }
+    n
+}
+
+priv fn fill_from_pipe(p: resample.Plan, output: std.os.Fd, threads: u64) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, resample.Bad } {
+    let (head, _) = resample.new_header(p.to, 0, true)
+    std.sys.Fs.write_all(output, head)?
+    let workers = resample.make_workers(p, threads)
+    let n = convert_stream(p, output, head.len(), mut workers)?
+    if n == 0 { fail resample.Bad { why: "no sound came from standard input" } }
+    let (now, tail) = resample.new_header(p.to, n, true)
+    let _ = std.sys.Fs.write_at(output, 0, now)?
+    if !tail.is_empty() { let _ = std.sys.Fs.write_at(output, now.len() + n * p.to.frame(), tail)? }
+    n
+}
+
+priv fn from_wav(q: Asked, input: std.os.Fd) -> (resample.Format, u64) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, resample.Bad } {
+    let w = resample.read_wav(input)?
+    let to = wanted(q, w.f)
+    let p = resample.Plan.new(w.f, to, q.dither)?
+    // Opened only now: an input that is no sound must not cost an output that is there already.
+    let output = std.sys.Fs.open(q.output, .ReadWriteCreateTrunc)?
+    let done: Result<u64, resample.Bad> = try { .Ok(fill_from_file(p, input, w, output, q.threads)?) } catch {
+        resample.Bad { why } => .Err(resample.Bad { why })
+        std.sys.IoError { .. } => .Err(resample.Bad { why: "cannot read ${q.input} or write ${q.output}" })
+    }
+    (to, finish(q.output, move output, move done)?)
+}
+
+priv fn from_file(q: Asked) -> (resample.Format, u64) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, resample.Bad } {
+    if q.in_rate != 0 || q.in_channels != 0 || q.in_kind is .Some(_) { fail resample.Bad { why: "--in-rate, --in-channels and --in-format are for raw samples from standard input" } }
+    if same_file(q.input, q.output) { fail resample.Bad { why: "the input and -o are the same file" } }
+    let input = std.sys.Fs.open(q.input, .Read)?
+    let done: Result<(resample.Format, u64), resample.Bad> = try { .Ok(from_wav(q, input)?) } catch {
+        resample.Bad { why } => .Err(resample.Bad { why })
+        std.sys.IoError { .. } => .Err(resample.Bad { why: "cannot read ${q.input} or write ${q.output}" })
+    }
+    std.sys.Fs.close(move input) ?? ()
+    done?
+}
+
+priv fn from_pipe(q: Asked) -> (resample.Format, u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, resample.Bad } {
+    let .Some(kind) = q.in_kind else { fail resample.Bad { why: "raw samples need --in-rate, --in-channels and --in-format" } }
+    if q.in_rate == 0 || q.in_channels == 0 { fail resample.Bad { why: "raw samples need --in-rate, --in-channels and --in-format" } }
+    let from = resample.Format { kind, channels: q.in_channels, rate: q.in_rate, mask: resample.usual_mask(q.in_channels) }
+    let to = wanted(q, from)
+    let p = resample.Plan.new(from, to, q.dither)?
+    let output = std.sys.Fs.open(q.output, .ReadWriteCreateTrunc)?
+    let done: Result<u64, resample.Bad> = try { .Ok(fill_from_pipe(p, output, q.threads)?) } catch {
+        resample.Bad { why } => .Err(resample.Bad { why })
+        std.sys.IoError { .. } => .Err(resample.Bad { why: "cannot read standard input or write ${q.output}" })
+    }
+    (to, finish(q.output, move output, move done)?)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } { provide { std.tasks.PoolTasks } { command_line(std.os.args()) } }
+
+/// Runs one command line and returns the exit status. For programs that have this one inside.
+pub fn command_line(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if a.is_empty() || a[0] == "--help" || a[0] == "-h" {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    try {
+        let q = read_flags(a, std.tasks.Tasks.width())?
+        let (to, n) = if q.input == "-" { from_pipe(q)? } else { from_file(q)? }
+        std.sys.Stdio.write_out("{\"rate\":${to.rate},\"channels\":${to.channels},\"format\":\"${to.kind.name()}\",\"frames\":$n}\n")?
+        0
+    } catch {
+        resample.Bad { why } => {
+            std.sys.Stdio.eprintln("bbresample: $why")
+            1
+        }
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("bbresample: cannot read or write $path")
+            1
+        }
+    }
+}
+
+/// The same for raw samples from standard input.
+pub fn convert_stream(p: resample.Plan, output: std.os.Fd, out_at: u64, mut workers: Vec<resample.Worker>) -> u64
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, resample.Bad }
+{
+    let size = p.from.frame()
+    let group = resample.AHEAD * workers.len()
+    let (lo, hi) = p.shape.span(0, (group + 1) * p.block)
+    let want = (hi - lo).to_u64() * size
+    let buf = std.bytes.Bytes.with_capacity(want)
+    // `buf` starts with input frame `base`; blocks before `done` are written.
+    let base: u64 = 0
+    let done: u64 = 0
+    loop {
+        let over = false
+        while buf.len() < want {
+            if std.sys.Stdio.read_in_max(mut buf, want - buf.len())? == 0 {
+                over = true
+                break
+            }
+        }
+        let frames = base + buf.len() / size
+        // Before the end is known, only blocks are made that have all their input.
+        let total = p.shape.count(frames)
+        let stop = (total + p.block - 1) / p.block
+        if !over {
+            stop = done
+            loop {
+                let (_, hi) = p.shape.span(stop * p.block, p.block)
+                if hi > frames.to_i64() { break }
+                stop += 1
+            }
+        }
+        let next = std.sync.Atomic.new(done)
+        let b = buf.view_of()[0..buf.len() / size * size]
+        std.tasks.par_for_chunks_mut(mut workers, 1) { _, me =>
+            loop {
+                let k = next.fetch_add(1, .Relaxed)
+                if k >= stop { break }
+                resample.make_block(p, k, if over { resample.block_count(p, k, total) } else { p.block }, b, base, mut me[0])
+                if !resample.write_piece(output, out_at + k * p.block * p.to.frame(), me[0].made.view_of()) {
+                    me[0].fault = .Some(resample.NOT_WRITTEN.clone())
+                    break
+                }
+            }
+        }
+        resample.first_fault(workers)?
+        if over { return total }
+        done = stop
+        let (lo, _) = p.shape.span(done * p.block, 1)
+        let keep = if lo < 0 { 0 } else { lo.to_u64() }
+        buf.consume((keep - base) * size)
+        base = keep
+    }
 }

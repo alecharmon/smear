@@ -1,9 +1,9 @@
-// FORK PATCH: #6. The command is a package of its own, so that a project that fetches the library does not check it.
+/// The command `bbloud`.
 Package {
     name: "loud.cli"
     entry: "loud.cli.main"
     deps: [
-        Dep { name: "loud", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "loud", caps: [.Fs, .Scheduler] }
     ]
     caps: [.Fs, .Stdio, .Env, .Scheduler]
 }

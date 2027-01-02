@@ -1,0 +1,9 @@
+/// Shared command logic of `bbsound`, separate from the library so projects that fetch `sound` do not need `.Stdio`.
+Package {
+    name: "sound.tool"
+    deps: [
+        Dep { name: "sound", caps: [.Fs, .Scheduler] }
+        Dep { name: "resample", caps: [.Fs, .Scheduler] }
+    ]
+    caps: [.Fs, .Stdio, .Scheduler]
+}

@@ -1,9 +1,9 @@
-// The command is a package of its own, so that a project that fetches the library does not check it.
+/// The command `bbsound`.
 Package {
     name: "sound.cli"
     entry: "sound.cli.main"
     deps: [
-        Dep { name: "sound", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "sound.tool", caps: [.Fs, .Stdio, .Env, .Scheduler] }
     ]
     caps: [.Fs, .Stdio, .Env, .Scheduler]
 }

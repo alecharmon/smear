@@ -112,7 +112,7 @@ test "weights: surrounds count more, the low-frequency channel does not count" {
 test "curve: the numbers of BS.1770 at 48 kHz, the same loudness at other rates" {
     let c = curve(48000)
     assert c.b0 == 1.53512485958697 && c.a2 == 0.73248077421585 && c.c1 == -1.99004745483398
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         for rate in [8000u64, 11025, 22050, 32000, 44100, 48000, 88200, 96000, 192000] {
             let f = format(.F32, 2, rate)
             let s = measured(f, sine(f, rate * 2, 997.0, -20.0), 2)?
@@ -171,7 +171,7 @@ fn plain(c: Curve, x: [f64], tick: u64) -> Vec<f64> {
 }
 
 test "measure: the pieces give what one long run gives" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         // More than one block, and an end in the middle of a hop.
         let f = format(.F32, 1, 8000)
         let p = Plan.new(f)
@@ -191,7 +191,7 @@ test "measure: the pieces give what one long run gives" {
 }
 
 test "measure: the same bits for any number of threads" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         for kind in [Kind.S16, Kind.S24, Kind.S32, Kind.F32] {
             let f = format(kind, 3, 8000)
             let data = noise(f, 8000 * 60, 9)
@@ -206,7 +206,7 @@ test "measure: the same bits for any number of threads" {
 }
 
 test "true peak: a sine whose samples miss its top" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let f = format(.F32, 1, 48000)
         let data: Vec<u8> = []
         for i in 0..48000u64 {
@@ -235,7 +235,7 @@ test "gate: quiet parts and the range" {
 }
 
 test "wav: what is written can be read" {
-    provide { std.sys.Host } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
         for kind in [Kind.S16, Kind.S24, Kind.S32, Kind.F32] {
             let f = format(kind, 1, 44100)
             let h = header(wav_of(f, noise(f, 1001, 3)))?
@@ -257,7 +257,7 @@ fn start_of(id: str) -> Vec<u8> {
 }
 
 test "wav: long files and lengths that lie" {
-    provide { std.sys.Host } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let f = format(.S16, 2, 48000)
         let fmt = fmt_of(f)
         // RF64 with the length in ds64.
@@ -301,7 +301,7 @@ test "wav: long files and lengths that lie" {
 }
 
 test "wav: impossible formats" {
-    provide { std.sys.Host } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
         // Place in the fmt chunk, value, and a part of the answer.
         for (at, v, why) in [(0u64, 2u16, "format 2"), (0, 6, "format 6"), (2, 0, "0 channels"), (2, 9, "9 channels"), (4, 100, "samples per second"), (12, 5, "bytes per frame"), (14, 8, "8 bits")] {
             let b = start_of("RIFF")
@@ -318,7 +318,7 @@ test "wav: impossible formats" {
 }
 
 test "wav: damaged headers never stop the program" {
-    provide { std.sys.Host } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let f = format(.F32, 2, 48000)
         let good = wav_of(f, noise(f, 10, 3))
         for n in 0..good.len() { assert !header(good[0..n].to_vec())?.is_empty() }
@@ -335,7 +335,7 @@ test "wav: damaged headers never stop the program" {
 }
 
 /// Levels `data` and returns the answer and the new sound.
-fn levelled(f: Format, data: Vec<u8>, target: f64, limit: f64, threads: u64) -> (Levelled, Vec<u8>) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+fn levelled(f: Format, data: Vec<u8>, target: f64, limit: f64, threads: u64) -> (Levelled, Vec<u8>) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
     let dir = std.r#test.TempDir.new()?
     let (a, b) = ("${dir.path()}/a", "${dir.path()}/b")
     let frames = data.len() / f.frame()
@@ -361,7 +361,7 @@ fn levelled(f: Format, data: Vec<u8>, target: f64, limit: f64, threads: u64) -> 
 }
 
 test "level: only a gain when the peaks allow it" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         for kind in [Kind.S16, Kind.S24, Kind.S32, Kind.F32] {
             let f = format(kind, 2, 48000)
             let (r, made) = levelled(f, sine(f, 48000 * 3, 997.0, -30.0), -20.0, -1.5, 3)?
@@ -374,7 +374,7 @@ test "level: only a gain when the peaks allow it" {
 }
 
 test "level: the limiter keeps the true peak, whatever the threads" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         for kind in [Kind.S16, Kind.S24, Kind.S32, Kind.F32] {
             let f = format(kind, 2, 8000)
             // Quiet noise with a loud burst every two seconds, the first one at the very start.
@@ -398,7 +398,7 @@ test "level: the limiter keeps the true peak, whatever the threads" {
 }
 
 test "level: silence is refused" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let f = format(.S16, 2, 48000)
         let answer = try { levelled(f, Vec.filled(48000 * 4, 0u8), -16.0, -1.5, 2)?.0.gain } catch {
             Bad { why } => if why.starts_with("nothing in this file") { 1.0 } else { 0.0 }
@@ -420,7 +420,7 @@ test "render: rounding, and whole numbers stay in range" {
 }
 
 test "extras: kept, and the loudness in bext is cleared" {
-    provide { std.sys.Host } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let f = format(.S16, 1, 48000)
         let body: Vec<u8> = Vec.filled(602, 7u8)
         body.put_u16_le(346, 2)
@@ -444,7 +444,7 @@ test "extras: kept, and the loudness in bext is cleared" {
 }
 
 test "level: a long file, whose gain is first looked for in some of its blocks" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let f = format(.S16, 1, 8000)
         let data: Vec<u8> = []
         let s: u64 = 5
@@ -465,7 +465,7 @@ test "level: a long file, whose gain is first looked for in some of its blocks" 
 }
 
 test "measure: numbers that are no sound are refused, and what is not a number is silence" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let f = format(.F32, 1, 8000)
         for (bits, fine) in [(0x7F000000u32, false), (0x50000000, false), (0x7FC00000, true), (0x7F800000, true), (0x47000000, true)] {
             let data: Vec<u8> = []

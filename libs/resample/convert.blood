@@ -89,7 +89,7 @@ priv fn inside(lo: i64, hi: i64, from: u64, to: u64) -> (u64, u64) {
 
 /// Turns block `k`, which has `count` output frames, into bytes. `b` holds input frames `base` and following; where there
 /// are none, the sound is silent.
-priv fn make_block(p: Plan, k: u64, count: u64, b: [u8], base: u64, mut w: Worker) {
+pub fn make_block(p: Plan, k: u64, count: u64, b: [u8], base: u64, mut w: Worker) {
     let bytes = count * p.to.frame()
     if w.made.len() != bytes { w.made.resize(bytes, 0) }
     if p.to.kind == .S16 {
@@ -132,7 +132,7 @@ priv fn fill_block<T: Real + std.Copy, V: Wide<T> + std.Copy>(p: Plan, f: Filter
     }
 }
 
-priv fn write_piece(fd: std.os.Fd, at: u64, b: [u8]) -> bool needs { std.sys.Fs } {
+pub fn write_piece(fd: std.os.Fd, at: u64, b: [u8]) -> bool needs { std.sys.Fs } {
     let done: u64 = 0
     while done < b.len() {
         let n = std.sys.Fs.write_at(fd, at + done, b[done..]) catch { std.sys.IoError { .. } => return false }
@@ -144,11 +144,11 @@ priv fn write_piece(fd: std.os.Fd, at: u64, b: [u8]) -> bool needs { std.sys.Fs 
 
 const NOT_WRITTEN: str = "cannot write the output"
 
-priv fn first_fault(workers: Vec<Worker>) fails { Bad } {
+pub fn first_fault(workers: Vec<Worker>) fails { Bad } {
     for w in workers { if w.fault is .Some(why) { fail Bad { why: why.clone() } } }
 }
 
-priv fn block_count(p: Plan, k: u64, total: u64) -> u64 { if total - k * p.block < p.block { total - k * p.block } else { p.block } }
+pub fn block_count(p: Plan, k: u64, total: u64) -> u64 { if total - k * p.block < p.block { total - k * p.block } else { p.block } }
 
 priv fn file_block(p: Plan, input: std.os.Fd, w: Wav, output: std.os.Fd, out_at: u64, k: u64, total: u64, mut me: Worker) -> bool needs { std.sys.Fs } {
     let count = block_count(p, k, total)
@@ -188,59 +188,4 @@ pub fn convert_file(p: Plan, input: std.os.Fd, w: Wav, output: std.os.Fd, out_at
     }
     first_fault(workers)?
     total
-}
-
-/// The same for raw samples from standard input.
-pub fn convert_stream(p: Plan, output: std.os.Fd, out_at: u64, mut workers: Vec<Worker>) -> u64
-    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Bad }
-{
-    let size = p.from.frame()
-    let group = AHEAD * workers.len()
-    let (lo, hi) = p.shape.span(0, (group + 1) * p.block)
-    let want = (hi - lo).to_u64() * size
-    let buf = std.bytes.Bytes.with_capacity(want)
-    // `buf` starts with input frame `base`; blocks before `done` are written.
-    let base: u64 = 0
-    let done: u64 = 0
-    loop {
-        let over = false
-        while buf.len() < want {
-            if std.sys.Stdio.read_in_max(mut buf, want - buf.len())? == 0 {
-                over = true
-                break
-            }
-        }
-        let frames = base + buf.len() / size
-        // Before the end is known, only blocks are made that have all their input.
-        let total = p.shape.count(frames)
-        let stop = (total + p.block - 1) / p.block
-        if !over {
-            stop = done
-            loop {
-                let (_, hi) = p.shape.span(stop * p.block, p.block)
-                if hi > frames.to_i64() { break }
-                stop += 1
-            }
-        }
-        let next = std.sync.Atomic.new(done)
-        let b = buf.view_of()[0..buf.len() / size * size]
-        std.tasks.par_for_chunks_mut(mut workers, 1) { _, me =>
-            loop {
-                let k = next.fetch_add(1, .Relaxed)
-                if k >= stop { break }
-                make_block(p, k, if over { block_count(p, k, total) } else { p.block }, b, base, mut me[0])
-                if !write_piece(output, out_at + k * p.block * p.to.frame(), me[0].made.view_of()) {
-                    me[0].fault = .Some(NOT_WRITTEN.clone())
-                    break
-                }
-            }
-        }
-        first_fault(workers)?
-        if over { return total }
-        done = stop
-        let (lo, _) = p.shape.span(done * p.block, 1)
-        let keep = if lo < 0 { 0 } else { lo.to_u64() }
-        buf.consume((keep - base) * size)
-        base = keep
-    }
 }

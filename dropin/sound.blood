@@ -463,7 +463,7 @@ priv fn sound_steps(s: Source, c: Change, g: Goal, place: str, mut steps: u64) -
         let to = between(place, steps)
         steps += 1
         provide { std.sys.Stdio.Capture } {
-            let _ = answer_of("sound", sound.command_line(["volume", now.path.clone(), "--gain", "${20.0 * std.f64.log10(x)}", "--over", "clip", "-o", to.clone()]))?
+            let _ = answer_of("sound", sound.tool.command_line(["volume", now.path.clone(), "--gain", "${20.0 * std.f64.log10(x)}", "--over", "clip", "-o", to.clone()]))?
         }
         now = Middle.of(to)?
     }

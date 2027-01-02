@@ -79,6 +79,7 @@ Workspace {
         "libs/scale/fuzz",
         "libs/sound",
         "libs/sound/cli",
+        "libs/sound/tool",
         "libs/subs",
         "libs/subs/cli",
         "libs/subs/film",

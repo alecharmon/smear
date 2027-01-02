@@ -30,7 +30,8 @@ Package {
         Dep { name: "mp3", caps: [.Fs, .Stdio, .Env, .Scheduler] }
         Dep { name: "opus", caps: [.Fs, .Stdio, .Env, .Scheduler] }
         Dep { name: "resample", caps: [.Fs, .Stdio, .Env, .Scheduler] }
-        Dep { name: "sound", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "sound", caps: [.Fs, .Scheduler] }
+        Dep { name: "sound.tool", caps: [.Fs, .Stdio, .Scheduler] }
         Dep { name: "loud", caps: [.Fs, .Stdio, .Env, .Scheduler] }
         Dep { name: "capture", caps: [.Fs, .Stdio, .Env, .Scheduler] }
         Dep { name: "net", caps: [.Fs, .Net, .Stdio, .Env, .Clock, .Random, .Scheduler] }
