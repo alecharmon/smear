@@ -3,9 +3,9 @@ Package {
     name: "dropin"
     entry: "dropin.main"
     deps: [
-        Dep { name: "vorbis", caps: [.Fs, .Stdio, .Env, .Scheduler] }
-        Dep { name: "ac3", caps: [.Fs, .Stdio, .Env, .Scheduler] }
-        Dep { name: "dts", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "vorbis", caps: [.Fs, .Scheduler] }
+        Dep { name: "ac3", caps: [.Fs, .Scheduler] }
+        Dep { name: "dts", caps: [.Fs, .Scheduler] }
         Dep { name: "convert", caps: [.Fs, .Stdio, .Env, .Scheduler] }
         Dep { name: "hevc", caps: [.Fs, .Stdio, .Env, .Scheduler] }
         Dep { name: "vp9", caps: [.Fs, .Stdio, .Env, .Scheduler] }
@@ -23,20 +23,27 @@ Package {
         Dep { name: "frames", caps: [.Fs, .Stdio, .Env, .Scheduler, .Process] }
         Dep { name: "gif", caps: [.Fs, .Stdio, .Env, .Scheduler] }
         Dep { name: "edit", caps: [.Fs, .Stdio, .Env, .Scheduler] }
-        Dep { name: "mkv", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "mkv", caps: [.Fs, .Scheduler] }
         Dep { name: "hls", caps: [.Fs, .Stdio, .Env, .Scheduler] }
-        Dep { name: "aac", caps: [.Fs, .Stdio, .Env, .Scheduler] }
-        Dep { name: "flac", caps: [.Fs, .Stdio, .Env, .Scheduler] }
-        Dep { name: "mp3", caps: [.Fs, .Stdio, .Env, .Scheduler] }
-        Dep { name: "opus", caps: [.Fs, .Stdio, .Env, .Scheduler] }
-        Dep { name: "resample", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "aac", caps: [.Fs, .Scheduler] }
+        Dep { name: "flac", caps: [.Fs, .Scheduler] }
+        Dep { name: "mp3", caps: [.Fs, .Scheduler] }
+        Dep { name: "opus", caps: [.Fs, .Scheduler] }
+        Dep { name: "resample", caps: [.Fs, .Scheduler] }
         Dep { name: "sound", caps: [.Fs, .Scheduler] }
+        Dep { name: "aac.tool", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "ac3.tool", caps: [.Fs, .Stdio, .Scheduler] }
+        Dep { name: "dts.tool", caps: [.Fs, .Stdio, .Scheduler] }
+        Dep { name: "flac.tool", caps: [.Fs, .Stdio, .Scheduler] }
+        Dep { name: "mp3.tool", caps: [.Fs, .Stdio, .Scheduler] }
+        Dep { name: "opus.tool", caps: [.Fs, .Stdio, .Env, .Scheduler] }
         Dep { name: "sound.tool", caps: [.Fs, .Stdio, .Scheduler] }
-        Dep { name: "loud", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "vorbis.tool", caps: [.Fs, .Stdio, .Scheduler] }
+        Dep { name: "loud", caps: [.Fs, .Scheduler] }
         Dep { name: "capture", caps: [.Fs, .Stdio, .Env, .Scheduler] }
         Dep { name: "net", caps: [.Fs, .Net, .Stdio, .Env, .Clock, .Random, .Scheduler] }
         Dep { name: "probe", caps: [.Fs, .Stdio, .Env, .Scheduler] }
-        Dep { name: "mp4", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "mp4", caps: [.Fs, .Scheduler] }
         Dep { name: "mp4.disk", caps: [.Fs, .Stdio, .Env, .Scheduler], allow_ffi: true }
         Dep { name: "dropin.system", caps: [.Fs, .Stdio, .Env], allow_ffi: true }
     ]

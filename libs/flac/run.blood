@@ -1,59 +1,7 @@
-/// `bbflac`: WAV to FLAC and back.
 namespace flac
-
-const USAGE: str = """
-    bbflac encode IN.wav [--level 0..8] [--no-md5] [--threads N] -o OUT.flac
-    bbflac decode IN.flac [--threads N] -o OUT.wav
-
-    encode takes WAV, RF64 and BW64 files with whole numbers of 8, 16, 24 or 32 bits and 1 to 8 channels. The file it writes
-    has a seek table and the MD5 of the sound; --no-md5 leaves that out, which is quicker. decode checks the MD5 and all
-    other checksums, and leaves no file when one is wrong.
-    The result does not depend on the number of threads.
-    """
 
 /// What to do. `span` can only be changed by tests; it says how a file is cut for the threads, and must not change anything.
 pub struct Asked { encode: bool, input: str, output: str, level: u64 = 5, md5: bool = true, threads: u64, span: u64 = SPAN }
-
-priv fn whole_number(flag: str, v: str, lo: u64, hi: u64) -> u64 fails { Bad } {
-    let n = std.num.parse_u64(v) catch { _ => fail Bad { why: "$flag needs a whole number from $lo to $hi" } }
-    if n < lo || n > hi { fail Bad { why: "$flag needs a whole number from $lo to $hi" } }
-    n
-}
-
-priv fn read_flags(a: Vec<str>, width: u64) -> Asked fails { Bad } {
-    let q = Asked { encode: a[0] == "encode", input: "", output: "", threads: width }
-    if !q.encode && a[0] != "decode" { fail Bad { why: "the first word must be encode or decode" } }
-    let i: u64 = 1
-    while i < a.len() {
-        let f = a[i].clone()
-        i += 1
-        if !f.starts_with("-") {
-            if !q.input.is_empty() { fail Bad { why: "more than one input" } }
-            q.input = move f
-            continue
-        }
-        if f == "--no-md5" && q.encode {
-            q.md5 = false
-            continue
-        }
-        if i >= a.len() { fail Bad { why: "$f needs a value, or is not an option" } }
-        let v = a[i].clone()
-        i += 1
-        if f == "-o" {
-            q.output = move v
-        } else if f == "--level" && q.encode {
-            q.level = whole_number(f, v, 0, 8)?
-        } else if f == "--threads" {
-            let n = whole_number(f, v, 1, 4096)?
-            q.threads = std.num.min(n, width)
-        } else {
-            fail Bad { why: "unknown option $f" }
-        }
-    }
-    if q.input.is_empty() { fail Bad { why: "no input" } }
-    if q.output.is_empty() { fail Bad { why: "no output; name it with -o" } }
-    q
-}
 
 /// Whether it is a file and not, say, /dev/null.
 priv fn is_plain(a: str) -> bool needs { std.sys.Fs } {
@@ -142,29 +90,4 @@ pub fn run(q: Asked, mut lost: Vec<str>) needs { std.sys.Fs, std.tasks.Tasks } f
     }
     std.sys.Fs.close(move input) ?? ()
     done?
-}
-
-
-/// Runs one command line and returns the exit status. For programs that have this one inside.
-pub fn command_line(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
-    if a.is_empty() || a[0] == "--help" || a[0] == "-h" {
-        std.sys.Stdio.eprintln(USAGE)
-        return 2
-    }
-    try {
-        let q = read_flags(a, std.tasks.Tasks.width())?
-        let lost: Vec<str> = []
-        run(q, mut lost)?
-        for x in lost { std.sys.Stdio.eprintln("bbflac: not kept: $x") }
-        0
-    } catch {
-        Bad { why } => {
-            std.sys.Stdio.eprintln("bbflac: $why")
-            1
-        }
-        std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln("bbflac: cannot read or write $path")
-            1
-        }
-    }
 }

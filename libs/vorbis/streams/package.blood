@@ -1,0 +1,5 @@
+/// Synthetic Ogg Vorbis test fixtures shared by `vorbis` and `vorbis.tool` tests.
+Package {
+    name: "vorbis.streams"
+    caps: []
+}

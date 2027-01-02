@@ -1,0 +1,8 @@
+/// Shared command logic of `bbmp3`, separate from the library so projects that fetch `mp3` do not need `.Stdio`.
+Package {
+    name: "mp3.tool"
+    deps: [
+        Dep { name: "mp3", caps: [.Fs, .Scheduler] }
+    ]
+    caps: [.Fs, .Stdio, .Scheduler]
+}

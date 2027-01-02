@@ -1,9 +1,9 @@
-// The command is a package of its own, so that a project that fetches the library does not check it.
+/// The command `bbdts`.
 Package {
     name: "dts.cli"
     entry: "dts.cli.main"
     deps: [
-        Dep { name: "dts", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "dts.tool", caps: [.Fs, .Stdio, .Env, .Scheduler] }
     ]
     caps: [.Fs, .Stdio, .Env, .Scheduler]
 }

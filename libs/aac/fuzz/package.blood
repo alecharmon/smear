@@ -1,10 +1,11 @@
-// FORK PATCH: #6. The fuzzer is a package of its own, so that a project that fetches the library does not check it.
+/// Fuzzer for `aac`.
 Package {
     name: "aac.fuzz"
     entry: "aac.fuzz.main"
     deps: [
-        Dep { name: "aac", caps: [.Fs, .Stdio, .Env, .Scheduler] }
-        Dep { name: "mp4", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "aac", caps: [.Fs, .Scheduler] }
+        Dep { name: "aac.tool", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "mp4", caps: [.Fs, .Scheduler] }
     ]
     caps: [.Fs, .Stdio, .Env, .Scheduler]
 }

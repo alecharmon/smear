@@ -1,4 +1,4 @@
-namespace opus
+namespace opus.tool
 
 const USAGE: str = """
     bbopus decode IN.opus|IN.webm|IN.mka -o OUT.wav
@@ -16,50 +16,50 @@ const USAGE: str = """
       --bitrate RATE   bits in a second, 32k to 256k (default 96k); the mean over 4.8 s
     """
 
-priv struct Asked { input: str, output: str, form: Form, threads: u64, cut: Option<Cut>, rate: u64 }
+priv struct Asked { input: str, output: str, form: opus.Form, threads: u64, cut: Option<opus.Cut>, rate: u64 }
 
-priv fn whole_number(flag: str, v: str, lo: u64, hi: u64) -> u64 fails { Bad } {
-    let n = std.num.parse_u64(v) catch { _ => fail Bad { why: "$flag needs a whole number, not '$v'" } }
-    if n < lo || n > hi { fail Bad { why: "$flag must be from $lo to $hi" } }
+priv fn whole_number(flag: str, v: str, lo: u64, hi: u64) -> u64 fails { opus.Bad } {
+    let n = std.num.parse_u64(v) catch { _ => fail opus.Bad { why: "$flag needs a whole number, not '$v'" } }
+    if n < lo || n > hi { fail opus.Bad { why: "$flag must be from $lo to $hi" } }
     n
 }
 
-priv fn read_flags(a: Vec<str>, width: u64) -> Asked fails { Bad } {
+priv fn read_flags(a: Vec<str>, width: u64) -> Asked fails { opus.Bad } {
     let q = Asked { input: "", output: "", form: .S16, threads: width, cut: .None, rate: 96000 }
     let i: u64 = 1
     while i < a.len() {
         let f = a[i].clone()
         i += 1
         if !f.starts_with("-") {
-            if !q.input.is_empty() { fail Bad { why: "more than one input: '${q.input}' and '$f'" } }
+            if !q.input.is_empty() { fail opus.Bad { why: "more than one input: '${q.input}' and '$f'" } }
             q.input = move f
             continue
         }
-        if i >= a.len() { fail Bad { why: "$f needs a value, or is not an option" } }
+        if i >= a.len() { fail opus.Bad { why: "$f needs a value, or is not an option" } }
         let v = a[i].clone()
         i += 1
         if f == "-o" {
             q.output = move v
         } else if f == "--format" {
-            q.form = if v == "s16" { .S16 } else if v == "s24" { .S24 } else if v == "f32" { .F32 } else { fail Bad { why: "--format is s16, s24 or f32" } }
+            q.form = if v == "s16" { .S16 } else if v == "s24" { .S24 } else if v == "f32" { .F32 } else { fail opus.Bad { why: "--format is s16, s24 or f32" } }
         } else if f == "--threads" {
             q.threads = std.num.min(whole_number(f, v, 1, 4096)?, width)
         } else if f == "--bitrate" {
             let k = v.ends_with("k")
             let digits: view str = if k { v[0..v.len() - 1] } else { v[0..v.len()] }
             q.rate = whole_number(f, digits, 0, 1000000)? * (if k { 1000 } else { 1 })
-            if q.rate < 32000 || q.rate > 256000 { fail Bad { why: "--bitrate must be from 32k to 256k" } }
+            if q.rate < 32000 || q.rate > 256000 { fail opus.Bad { why: "--bitrate must be from 32k to 256k" } }
         } else if f == "--cut" {
             // For measurements: samples in a block and before it, as BLOCK,WARM.
             let parts = v.split(",")
-            if parts.len() != 2 { fail Bad { why: "--cut is BLOCK,WARM" } }
-            q.cut = .Some(Cut { block: whole_number(f, parts[0], 5760, 1000000000000)?, warm: whole_number(f, parts[1], 0, 100000000)? })
+            if parts.len() != 2 { fail opus.Bad { why: "--cut is BLOCK,WARM" } }
+            q.cut = .Some(opus.Cut { block: whole_number(f, parts[0], 5760, 1000000000000)?, warm: whole_number(f, parts[1], 0, 100000000)? })
         } else {
-            fail Bad { why: "unknown option $f" }
+            fail opus.Bad { why: "unknown option $f" }
         }
     }
-    if q.input.is_empty() { fail Bad { why: "no input" } }
-    if q.output.is_empty() { fail Bad { why: "no output; it is given with -o" } }
+    if q.input.is_empty() { fail opus.Bad { why: "no input" } }
+    if q.output.is_empty() { fail opus.Bad { why: "no output; it is given with -o" } }
     q
 }
 
@@ -76,7 +76,7 @@ priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
 }
 
 /// Decodes everything in `s` to WAV; returns the line to print.
-priv fn write_wav(q: Asked, move s: Source, input: std.os.Fd, output: std.os.Fd) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+priv fn write_wav(q: Asked, move s: opus.Source, input: std.os.Fd, output: std.os.Fd) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, opus.Bad } {
     let outs = s.links[0].setup.channels
     let total: u64 = 0
     for l in s.links { total += l.heard }
@@ -88,10 +88,10 @@ priv fn write_wav(q: Asked, move s: Source, input: std.os.Fd, output: std.os.Fd)
     let data = total * outs * q.form.bytes()
     let head = mp3.wav_header(kind, outs, 48000, data)
     std.sys.Fs.write_all(output, head)?
-    let j = Job.new(move s, outs, q.form, head.len(), q.cut)
-    let t = Turns.new()
-    let workers: Vec<Worker> = []
-    for _ in 0..std.num.min(q.threads, std.num.max(j.blocks.len(), 1)) { workers.push(Worker.new(outs)) }
+    let j = opus.Job.new(move s, outs, q.form, head.len(), q.cut)
+    let t = opus.Turns.new()
+    let workers: Vec<opus.Worker> = []
+    for _ in 0..std.num.min(q.threads, std.num.max(j.blocks.len(), 1)) { workers.push(opus.Worker.new(outs)) }
     let wrong = j.run(t, input, output, mut workers)?
     if data % 2 == 1 { let _ = std.sys.Fs.write_at(output, head.len() + data, b"\x00")? }
     let c = j.source
@@ -99,8 +99,8 @@ priv fn write_wav(q: Asked, move s: Source, input: std.os.Fd, output: std.os.Fd)
 }
 
 /// `BBOPUS_KNOBS="name=value ..."` changes numbers of the encoder for experiments. Nothing checks them.
-priv fn read_knobs() -> Knobs needs { std.sys.Env } {
-    let k = Knobs {}
+priv fn read_knobs() -> opus.Knobs needs { std.sys.Env } {
+    let k = opus.Knobs {}
     let .Some(text) = std.sys.Env.var("BBOPUS_KNOBS") else { return k }
     for word in text.split(" ") {
         let two = word.split("=")
@@ -117,48 +117,48 @@ priv fn read_knobs() -> Knobs needs { std.sys.Env } {
 }
 
 /// Reads the header of a WAV file.
-priv fn find_sound(input: std.os.Fd) -> Plain needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+priv fn find_sound(input: std.os.Fd) -> opus.Plain needs { std.sys.Fs } fails { std.sys.IoError, opus.Bad } {
     let w = loud.read_wav(input) catch {
-        loud.Bad { why } => fail Bad { why }
+        loud.Bad { why } => fail opus.Bad { why }
         std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
     }
-    if w.f.channels > 2 { fail Bad { why: "${w.f.channels} channels; one and two are supported" } }
-    if w.f.rate < 8000 || w.f.rate > 192000 { fail Bad { why: "${w.f.rate} samples per second; 8000 to 192000 are supported" } }
-    if w.frames == 0 { fail Bad { why: "no sound in this WAV file" } }
-    if w.frames / w.f.rate > 100000 { fail Bad { why: "more than 27 hours of sound" } }
-    Plain { f: w.f, at: w.data_at, stored: w.frames, frames: w.frames }
+    if w.f.channels > 2 { fail opus.Bad { why: "${w.f.channels} channels; one and two are supported" } }
+    if w.f.rate < 8000 || w.f.rate > 192000 { fail opus.Bad { why: "${w.f.rate} samples per second; 8000 to 192000 are supported" } }
+    if w.frames == 0 { fail opus.Bad { why: "no sound in this WAV file" } }
+    if w.frames / w.f.rate > 100000 { fail opus.Bad { why: "more than 27 hours of sound" } }
+    opus.Plain { f: w.f, at: w.data_at, stored: w.frames, frames: w.frames }
 }
 
-priv fn write_opus(q: Asked, wav: Plain, knobs: Knobs, input: std.os.Fd, output: std.os.Fd) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
-    let rise: Option<Rise> = if wav.f.rate == 48000 { .None } else { .Some(Rise.new(wav.f.rate)) }
+priv fn write_opus(q: Asked, wav: opus.Plain, knobs: opus.Knobs, input: std.os.Fd, output: std.os.Fd) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, opus.Bad } {
+    let rise: Option<opus.Rise> = if wav.f.rate == 48000 { .None } else { .Some(opus.Rise.new(wav.f.rate)) }
     let sound = wav
     if rise is .Some(r) { sound.frames = r.shape.count(wav.stored) }
-    let head = head_pages(checksum_tables(), wav.f.channels, wav.f.rate)
+    let head = opus.head_pages(opus.checksum_tables(), wav.f.channels, wav.f.rate)
     std.sys.Fs.write_all(output, head.view_of())?
-    let count = frames_for(sound.frames)
-    let j = Order { wav: sound, rise: move rise, rate: q.rate, count, out_at: head.len(), knobs }
-    let t = Turns.new()
-    let coders: Vec<Coder> = []
-    for _ in 0..std.num.min(q.threads, count / PART + 1) { coders.push(Coder.new(j.rise)) }
-    let bytes = encode(j, t, input, output, mut coders)?
+    let count = opus.frames_for(sound.frames)
+    let j = opus.Order { wav: sound, rise: move rise, rate: q.rate, count, out_at: head.len(), knobs }
+    let t = opus.Turns.new()
+    let coders: Vec<opus.Coder> = []
+    for _ in 0..std.num.min(q.threads, count / opus.PART + 1) { coders.push(opus.Coder.new(j.rise)) }
+    let bytes = opus.encode(j, t, input, output, mut coders)?
     let mean = bytes * 400 / count
     "{\"channels\":${j.wav.f.channels},\"samples\":${j.wav.frames},\"packets\":$count,\"bytes\":$bytes,\"bits_per_second\":$mean}\n"
 }
 
 /// What the input was found to be.
-priv enum Found { Packets { s: Source }, Sound { s: Plain } }
+priv enum Found { Packets { s: opus.Source }, Sound { s: opus.Plain } }
 
-priv fn work(q: Asked, encode: bool, knobs: Knobs, track: Option<u64>, first: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
-    if same_file(q.input, q.output) { fail Bad { why: "the input and -o are the same file" } }
+priv fn work(q: Asked, encode: bool, knobs: opus.Knobs, track: Option<u64>, first: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, opus.Bad } {
+    if same_file(q.input, q.output) { fail opus.Bad { why: "the input and -o are the same file" } }
     let input = std.sys.Fs.open(q.input, .Read)?
     // An input of the wrong kind must not cost an output that is there already.
-    let found: Result<Found, Bad> = try {
+    let found: Result<Found, opus.Bad> = try {
         if encode { .Ok(.Sound(find_sound(input)?)) }
-        else if track is .Some(_) { .Ok(.Packets(read_matroska(input, track, first)?)) }
-        else { .Ok(.Packets(read_source(input)?)) }
+        else if track is .Some(_) { .Ok(.Packets(opus.read_matroska(input, track, first)?)) }
+        else { .Ok(.Packets(opus.read_source(input)?)) }
     } catch {
-        Bad { why } => .Err(Bad { why })
-        std.sys.IoError { .. } => .Err(Bad { why: "cannot read ${q.input}" })
+        opus.Bad { why } => .Err(opus.Bad { why })
+        std.sys.IoError { .. } => .Err(opus.Bad { why: "cannot read ${q.input}" })
     }
     let what = match move found {
         .Ok(x) => move x
@@ -173,14 +173,14 @@ priv fn work(q: Asked, encode: bool, knobs: Knobs, track: Option<u64>, first: u6
             fail e
         }
     }
-    let done: Result<str, Bad> = try {
+    let done: Result<str, opus.Bad> = try {
         match move what {
             .Packets(s) => .Ok(write_wav(q, move s, input, output)?)
             .Sound(s) => .Ok(write_opus(q, s, knobs, input, output)?)
         }
     } catch {
-        Bad { why } => .Err(Bad { why })
-        std.sys.IoError { .. } => .Err(Bad { why: "cannot read ${q.input} or write ${q.output}" })
+        opus.Bad { why } => .Err(opus.Bad { why })
+        std.sys.IoError { .. } => .Err(opus.Bad { why: "cannot read ${q.input} or write ${q.output}" })
     }
     std.sys.Fs.close(move input) ?? ()
     std.sys.Fs.close(move output) ?? ()
@@ -191,11 +191,11 @@ priv fn work(q: Asked, encode: bool, knobs: Knobs, track: Option<u64>, first: u6
 /// Runs one command with up to `width` threads; the answer is the exit status.
 /// For Matroska decoding, `track` selects an absolute stream index.
 pub fn run(a: Vec<str>, width: u64, track: Option<u64> = .None, first: u64 = 0) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
-    run_with_knobs(a, width, if !a.is_empty() && a[0] == "encode" { read_knobs() } else { Knobs {} }, track, first)
+    run_with_knobs(a, width, if !a.is_empty() && a[0] == "encode" { read_knobs() } else { opus.Knobs {} }, track, first)
 }
 
 /// Run with encoder settings chosen by the caller, independent of the process environment.
-pub fn run_with_knobs(a: Vec<str>, width: u64, knobs: Knobs, track: Option<u64> = .None, first: u64 = 0) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+pub fn run_with_knobs(a: Vec<str>, width: u64, knobs: opus.Knobs, track: Option<u64> = .None, first: u64 = 0) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     if a.is_empty() || (a[0] != "decode" && a[0] != "encode") {
         std.sys.Stdio.eprintln(USAGE)
         return 2
@@ -204,7 +204,7 @@ pub fn run_with_knobs(a: Vec<str>, width: u64, knobs: Knobs, track: Option<u64> 
         work(read_flags(a, width)?, a[0] == "encode", knobs, track, first)?
         0
     } catch {
-        Bad { why } => {
+        opus.Bad { why } => {
             std.sys.Stdio.eprintln("bbopus: $why")
             1
         }

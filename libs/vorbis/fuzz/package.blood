@@ -1,10 +1,12 @@
-// The fuzzer is a package of its own, so that a project that fetches the library does not check it.
+/// Fuzzer for `vorbis`.
 Package {
     name: "vorbis.fuzz"
     entry: "vorbis.fuzz.main"
     deps: [
-        Dep { name: "vorbis", caps: [.Fs, .Stdio, .Env, .Scheduler] }
-        Dep { name: "resample", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "vorbis", caps: [.Fs, .Scheduler] }
+        Dep { name: "vorbis.tool", caps: [.Fs, .Stdio, .Scheduler] }
+        Dep { name: "opus", caps: [.Fs, .Scheduler] }
+        Dep { name: "resample", caps: [.Fs, .Scheduler] }
     ]
     caps: [.Fs, .Stdio, .Env, .Scheduler]
 }

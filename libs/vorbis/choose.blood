@@ -1,0 +1,18 @@
+namespace vorbis
+
+/// Leaves only stream `n`, or all with 0. All that are left must have the same rate and channels, because a WAV file has one of each.
+pub fn Source.choose(mut s: Source, n: u64) fails { Bad } {
+    if s.links.is_empty() { fail Bad { why: "there is no stream in the file" } }
+    if n > s.links.len() { fail Bad { why: "there is no stream $n; the file has ${s.links.len()}" } }
+    if n > 0 {
+        s.links.swap(0, n - 1)
+        s.links.truncate(1)
+    }
+    let a = s.links[0].head
+    for i in 1..s.links.len() {
+        let b = s.links[i].head
+        if a.channels != b.channels || a.rate != b.rate {
+            fail Bad { why: "stream ${i + 1} has ${b.channels} channels at ${b.rate} Hz, the first one ${a.channels} at ${a.rate}; one WAV file cannot hold both, --stream chooses one" }
+        }
+    }
+}

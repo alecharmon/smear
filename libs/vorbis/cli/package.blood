@@ -1,9 +1,9 @@
-// The command is a package of its own, so that a project that fetches the library does not check it.
+/// The command `bbvorbis`.
 Package {
     name: "vorbis.cli"
     entry: "vorbis.cli.main"
     deps: [
-        Dep { name: "vorbis", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "vorbis.tool", caps: [.Fs, .Stdio, .Env, .Scheduler] }
     ]
     caps: [.Fs, .Stdio, .Env, .Scheduler]
 }

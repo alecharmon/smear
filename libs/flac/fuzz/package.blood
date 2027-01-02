@@ -1,9 +1,9 @@
-// The fuzzer is a package of its own, so that a project that fetches the library does not check it.
+/// Fuzzer for `flac`.
 Package {
     name: "flac.fuzz"
     entry: "flac.fuzz.main"
     deps: [
-        Dep { name: "flac", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "flac", caps: [.Fs, .Scheduler] }
     ]
     caps: [.Fs, .Stdio, .Env, .Scheduler]
 }

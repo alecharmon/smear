@@ -280,8 +280,8 @@ priv fn load(dir: str, name: str, crc: flac.Crc) -> Seed needs { std.sys.Fs } fa
     Seed { name: name.clone(), bytes: move bytes, wav, marks: move marks, frames: move frames }
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
         try {
             let args = std.os.args()
             if args.len() != 3 {

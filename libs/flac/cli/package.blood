@@ -1,9 +1,9 @@
-// The command is a package of its own, so that a project that fetches the library does not check it.
+/// The command `bbflac`.
 Package {
     name: "flac.cli"
     entry: "flac.cli.main"
     deps: [
-        Dep { name: "flac", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "flac.tool", caps: [.Fs, .Stdio, .Env, .Scheduler] }
     ]
     caps: [.Fs, .Stdio, .Env, .Scheduler]
 }

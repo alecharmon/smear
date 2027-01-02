@@ -1,9 +1,10 @@
-// The fuzzer is a package of its own, so that a project that fetches the library does not check it.
+/// Fuzzer for `ac3`.
 Package {
     name: "ac3.fuzz"
     entry: "ac3.fuzz.main"
     deps: [
-        Dep { name: "ac3", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "ac3", caps: [.Fs, .Scheduler] }
+        Dep { name: "ac3.tool", caps: [.Fs, .Stdio, .Scheduler] }
     ]
     caps: [.Fs, .Stdio, .Env, .Scheduler]
 }

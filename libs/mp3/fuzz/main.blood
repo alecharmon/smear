@@ -95,8 +95,8 @@ priv fn damage(s: Seed, mut r: Dice) -> Vec<u8> {
 priv fn try_input(data: Vec<u8>, block: u64, format: str) -> Option<bool> fails { std.sys.IoError } {
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic } {
         std.sys.Fs.write("in", data)?
-        let one = mp3.run(["decode", "in", "-o", "a", "--format", format.clone(), "--block", "$block"], 1)
-        let two = mp3.run(["decode", "in", "-o", "b", "--format", format.clone(), "--block", "1000000"], 1)
+        let one = mp3.tool.run(["decode", "in", "-o", "a", "--format", format.clone(), "--block", "$block"], 1)
+        let two = mp3.tool.run(["decode", "in", "-o", "b", "--format", format.clone(), "--block", "1000000"], 1)
         if one != two { return .None }
         if one != 0 { return .Some(false) }
         if !std.bytes.eq(std.sys.Fs.read("a")?, std.sys.Fs.read("b")?) { return .None }

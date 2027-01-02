@@ -1,9 +1,10 @@
-// FORK PATCH: #6. The fuzzer is a package of its own, so that a project that fetches the library does not check it.
+/// Fuzzer for `opus`.
 Package {
     name: "opus.fuzz"
     entry: "opus.fuzz.main"
     deps: [
-        Dep { name: "opus", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "opus", caps: [.Fs, .Scheduler] }
+        Dep { name: "opus.tool", caps: [.Fs, .Stdio, .Env, .Scheduler] }
     ]
     caps: [.Fs, .Stdio, .Env, .Scheduler]
 }

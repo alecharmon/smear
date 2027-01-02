@@ -1,9 +1,9 @@
-// The command is a package of its own, so that a project that fetches the library does not check it.
+/// The command `bbac3`.
 Package {
     name: "ac3.cli"
     entry: "ac3.cli.main"
     deps: [
-        Dep { name: "ac3", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "ac3.tool", caps: [.Fs, .Stdio, .Env, .Scheduler] }
     ]
     caps: [.Fs, .Stdio, .Env, .Scheduler]
 }

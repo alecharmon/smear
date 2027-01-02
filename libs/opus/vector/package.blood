@@ -1,9 +1,9 @@
-// FORK PATCH: #6. The test vector program is a package of its own, so that a project that fetches the library does not check it.
+/// Official Opus test vector decoder.
 Package {
     name: "opus.vector"
     entry: "opus.vector.main"
     deps: [
-        Dep { name: "opus", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "opus", caps: [.Fs, .Scheduler] }
     ]
     caps: [.Fs, .Stdio, .Env, .Scheduler]
 }
