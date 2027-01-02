@@ -1,0 +1,17 @@
+/// Optional hardware HEVC decoding. No GPU toolchain or Metal shader build is needed.
+Package {
+    name: "hevc.apple"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "hevc", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "mp4", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+    ]
+    ffi: Ffi {
+        symbols: ["bbvt_*"]
+        macos: Link {
+            c_sources: ["native/video.m"]
+            c_flags: ["-O3", "-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["Foundation", "Metal", "CoreFoundation", "CoreMedia", "CoreVideo", "VideoToolbox", "IOSurface"]
+        }
+    }
+}

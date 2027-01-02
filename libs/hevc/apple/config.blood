@@ -1,0 +1,128 @@
+/// The compressed input stays in Smear's MP4 reader. Only the parameter
+/// sets and the access units for the requested runs go to VideoToolbox.
+namespace hevc.apple
+
+@derive(Copy) @repr(C)
+struct Format {
+    width: u64
+    height: u64
+    depth: u64
+    full: u64
+    length: u64
+    scale: u64
+}
+
+struct Config {
+    format: Format
+    /// VPS, SPS and PPS in that order, with emulation prevention bytes.
+    sets: Vec<Vec<u8>>
+}
+
+fn settings(m: mp4.Movie, track: u64) -> Config fails { hevc.Bad, mp4.Bad } {
+    let entries = mp4.sample_entries(m, track)?
+    let scale = m.tracks[track].timescale
+    if scale == 0 || scale > 0x7fff_ffff { fail hevc.Bad { why: "track $track has no Core Media time scale" } }
+    if entries.len() != 1 || (entries[0].kind != mp4.tag("hvc1") && entries[0].kind != mp4.tag("hev1")) {
+        fail hevc.Bad { why: "VideoToolbox needs one hvc1 or hev1 sample entry in track $track" }
+    }
+    let boxes = mp4.tail(entries[0].body, 78)?
+    let d = m.head.view_of()
+    let .Some(c) = mp4.find_atom(d, boxes, mp4.tag("hvcC")) else { fail hevc.Bad { why: "no hvcC in track $track" } }
+    config(d[c.at..c.at + c.len], sample_range(d, boxes)?, scale)?
+}
+
+/// A colour profile can precede the nclx box. Check every range flag
+/// before selecting the pixel format to avoid implicit range conversion.
+fn sample_range(d: [u8], boxes: mp4.Span) -> Option<bool> fails { mp4.Bad } {
+    let range: Option<bool> = .None
+    let at = boxes.at
+    while mp4.next_atom(d, mut at, boxes.at + boxes.len)? is .Some(x) {
+        if x.kind != mp4.tag("colr") || mp4.get32(d, x.body, 0)? != mp4.tag("nclx") { continue }
+        let flag = mp4.get8(d, x.body, 10)? & 128 != 0
+        if range is .Some(old) && old != flag { fail mp4.Bad { why: "MP4 colour boxes disagree about the sample range" } }
+        range = .Some(flag)
+    }
+    range
+}
+
+/// HEVCDecoderConfigurationRecord (ISO/IEC 14496-15). Require one stable
+/// configuration. In-band copies of these same parameter sets are fine.
+fn config(d: [u8], range: Option<bool>, scale: u64) -> Config fails { hevc.Bad } {
+    let broken = "incomplete or unsupported HEVC configuration for VideoToolbox"
+    if d.len() < 23 || d[0] != 1 { fail hevc.Bad { why: broken } }
+    let length = (d[21].to_u64() & 3) + 1
+    if length == 3 { fail hevc.Bad { why: broken } }
+    let sets: Vec<Vec<u8>> = [[], [], []]
+    let at: u64 = 23
+    for _ in 0..d[22] {
+        if d.len() - at < 3 { fail hevc.Bad { why: broken } }
+        let kind = d[at].to_u64() & 63
+        let count = std.bytes.load_u16_be(d, at + 1).to_u64()
+        at += 3
+        for _ in 0..count {
+            if d.len() - at < 2 { fail hevc.Bad { why: broken } }
+            let n = std.bytes.load_u16_be(d, at).to_u64()
+            at += 2
+            if n < 3 || n > d.len() - at || d[at].to_u64() != 2 * kind || d[at + 1] >> 3 != 0 || d[at + 1] & 7 == 0 {
+                fail hevc.Bad { why: broken }
+            }
+            if kind >= 32 && kind <= 34 {
+                if !sets[kind - 32].is_empty() { fail hevc.Bad { why: "several HEVC parameter sets of type $kind" } }
+                sets[kind - 32] = d[at..at + n].to_vec()
+            } else if kind != 39 && kind != 40 { fail hevc.Bad { why: broken } }
+            at += n
+        }
+    }
+    for s in sets { if s.is_empty() { fail hevc.Bad { why: broken } } }
+    let unit = std.bytes.Bytes.new()
+    hevc.unescape(sets[0], sets[0].len(), mut unit)
+    hevc.check_video_set(unit)?
+    hevc.unescape(sets[1], sets[1].len(), mut unit)
+    let id: u64 = 0
+    let s = hevc.Sequence.read(unit, mut id)?
+    if !s.signal_complete { fail hevc.Bad { why: "incomplete HEVC colour information" } }
+    if (s.depth != 8 && s.depth != 10) || s.depth != s.chroma_depth || s.width % 2 != 0 || s.height % 2 != 0 || s.left != 0 || s.top != 0 {
+        fail hevc.Bad { why: "VideoToolbox needs an even 8 or 10 bit 4:2:0 picture starting at the top left" }
+    }
+    hevc.unescape(sets[2], sets[2].len(), mut unit)
+    let picture_id: u64 = 0
+    let p = hevc.Picture.read(unit, mut picture_id)?
+    if p.sequence != id { fail hevc.Bad { why: "the HEVC picture refers to a missing sequence" } }
+    // H.265 E.3.1 infers video range when the bitstream omits the flag.
+    let full = s.full_range ?? false
+    if range is .Some(a) && a != full { fail hevc.Bad { why: "HEVC and MP4 disagree about the sample range" } }
+    let format = Format { width: s.width, height: s.height, depth: s.depth, full: if full { 1 } else { 0 }, length, scale }
+    Config { format, sets: move sets }
+}
+
+/// Check the packet before submitting it, including references that will
+/// not be displayed. Never let a changed format reach a fixed-size surface.
+fn Config.picture(c: Config, d: [u8], start: bool) -> u64 fails { hevc.Bad } {
+    let length = c.format.length
+    let at: u64 = 0
+    let first: Option<u64> = .None
+    while at < d.len() {
+        if length > d.len() - at { fail hevc.Bad { why: "short HEVC unit length" } }
+        let n: u64 = 0
+        for _ in 0..length { n = (n << 8) | d[at].to_u64(); at += 1 }
+        if n < 2 || n > d.len() - at { fail hevc.Bad { why: "a unit is longer than its picture's data" } }
+        if d[at] & 0x81 != 0 || d[at + 1] >> 3 != 0 || d[at + 1] & 7 == 0 {
+            fail hevc.Bad { why: "invalid or layered HEVC unit" }
+        }
+        let kind = d[at].to_u64() >> 1
+        if kind <= 31 {
+            if n < 3 || (kind > 9 && kind < 16) || kind > 21 { fail hevc.Bad { why: "unsupported HEVC slice" } }
+            let begins = d[at + 2] & 128 != 0
+            if (first is .None) != begins || (first is .Some(k) && kind != k) {
+                fail hevc.Bad { why: "expected one complete HEVC picture per packet" }
+            }
+            first = .Some(kind)
+        } else if kind <= 34 && d[at..at + n] != c.sets[kind - 32].view_of() {
+            fail hevc.Bad { why: "the HEVC settings change inside a track" }
+        }
+        at += n
+    }
+    let .Some(kind) = first else { fail hevc.Bad { why: "packet without a HEVC picture" } }
+    if start && (kind < 16 || kind > 21) { fail hevc.Bad { why: "the seek does not start at an HEVC random access picture" } }
+    kind
+}

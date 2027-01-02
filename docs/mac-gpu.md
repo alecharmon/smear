@@ -1,5 +1,8 @@
 # Apple silicon video pipelines
 
+To extract indexed HEVC frames from one or two tracks as native samples
+or Metal textures, use [the VideoToolbox decoder](hevc-apple.md).
+
 This is a separate build for the Metal and VideoToolbox workflows. For the FFmpeg-compatible CLI on macOS, use [the main build](../README.md#build-from-source). Both build scripts write `build/smear`.
 
 ## Build

@@ -1,0 +1,69 @@
+/// A downstream consumer may need a frame beyond the callback. Keep the
+/// first pair while decoding more, then read it after both sessions close.
+namespace hevc.apple.tools
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, hevc.apple.Native } {
+        try {
+            let args = std.os.args()
+            if args.len() != 1 {
+                pairs(args)?
+                return 0
+            }
+            let saved = Vec.new_linear<hevc.apple.Frame>()
+            defer saved.drain_with { move image => image.close() }
+            keep_first(args[0], mut saved)?
+            let buf: Vec<u8> = []
+            for f in saved {
+                if f.pixel_buffer() == 0 { fail hevc.Bad { why: "missing pixel buffer" } }
+                f.planar(mut buf)?
+                std.sys.Stdio.write_out(buf)?
+            }
+            0
+        } catch {
+            hevc.Bad { why } | mp4.Bad { why } => { std.sys.Stdio.eprintln(why); 1 }
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("$kind"); 1 }
+        }
+    }
+}
+
+fn keep_first(path: str, mut saved: Vec<hevc.apple.Frame>) needs { std.sys.Fs, hevc.apple.Native } fails { std.sys.IoError, mp4.Bad, hevc.Bad } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let movie = mp4.Movie.read(fd)?
+    let map = std.sys.Fs.mmap_ro_fd(fd)?
+    defer std.ReadMap.close(move map) ?? ()
+    let tracks = [hevc.video_track(movie, 0)?, hevc.video_track(movie, 1)?]
+    hevc.apple.extract_batched(movie, map.view_of(), tracks, [0, 1, 7, 22], 3) { clocks, images =>
+        if clocks[0].index == 0 {
+            for f in images { saved.push_linear(f.retain()) }
+        }
+    }?
+}
+
+priv fn number(s: str) -> u64 fails { hevc.Bad } {
+    std.num.parse_u64(s) catch { _ => fail hevc.Bad { why: "expected a number, got $s" } }
+}
+
+/// Same output as the portable pairs example. The third argument controls
+/// how many compressed samples to queue at a time for each decoder.
+priv fn pairs(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, hevc.apple.Native } fails { std.sys.IoError, mp4.Bad, hevc.Bad } {
+    if args.len() < 3 { fail hevc.Bad { why: "usage: vt-pairs FILE [pair|VIDEO BATCH [INDEX ...]]" } }
+    let fd = std.sys.Fs.open(args[0], .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let movie = mp4.Movie.read(fd)?
+    let map = std.sys.Fs.mmap_ro_fd(fd)?
+    defer std.ReadMap.close(move map) ?? ()
+    let tracks: Vec<u64> = if args[1] == "pair" { [hevc.video_track(movie, 0)?, hevc.video_track(movie, 1)?] }
+        else { [hevc.video_track(movie, number(args[1])?)?] }
+    let indices: Vec<u64> = []
+    for i in 3..args.len() { indices.push(number(args[i])?) }
+    let scratch: Vec<u8> = []
+    hevc.apple.extract_batched(movie, map.view_of(), tracks, indices, number(args[2])?) { clocks, pictures =>
+        for k in 0..clocks.len() {
+            let c = clocks[k]
+            pictures[k].chunks(mut scratch) { bytes => std.sys.Stdio.write_out(bytes)? }?
+            std.sys.Stdio.eprintln("${c.track},${c.index},${c.pts},${c.timescale}")
+        }
+    }?
+}

@@ -28,6 +28,8 @@ Workspace {
         "libs/h264/fuzz",
         "libs/h264enc",
         "libs/hevc",
+        "libs/hevc/apple",
+        "libs/hevc/apple/tools",
         "libs/hevc/cli",
         "libs/hevc/fuzz",
         "libs/hevc/pairs",

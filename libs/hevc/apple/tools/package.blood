@@ -1,0 +1,11 @@
+// Keep host services in the example so projects can fetch hevc.apple on its own.
+Package {
+    name: "hevc.apple.tools"
+    entry: "hevc.apple.tools.main"
+    deps: [
+        Dep { name: "hevc.apple", caps: [.Fs, .Stdio, .Env, .Scheduler], allow_ffi: true }
+        Dep { name: "hevc", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "mp4", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+    ]
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+}

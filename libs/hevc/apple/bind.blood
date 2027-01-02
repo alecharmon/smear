@@ -1,0 +1,180 @@
+/// The FFI owns the session and the buffers handed out by VideoToolbox.
+/// All pointers are opaque. An input slice is only valid during its call.
+namespace hevc.apple
+
+@derive(Copy) @repr(transparent)
+struct Session { priv raw: u64 }
+@derive(Copy) @repr(transparent)
+struct Pixel { priv raw: u64 }
+@derive(Copy) @repr(transparent)
+struct CacheHandle { priv raw: u64 }
+@derive(Copy) @repr(transparent)
+struct TextureHandle { priv raw: u64 }
+
+pub shareable extern service Native {
+    @target(os = "macos") fn open(cfg: Format, vps: [u8], sps: [u8], pps: [u8]) -> Option<Session> = "bbvt_open"
+    @target(os = "macos") fn close(s: Session) = "bbvt_close"
+    @target(os = "macos") fn restart(s: Session) -> i32 = "bbvt_restart"
+    @target(os = "macos") fn error(mut text: [u8]) -> u64 = "bbvt_error"
+    @target(os = "macos") fn submit(s: Session, d: [u8], pts: i64, dts: i64, duration: u64, sync: i32, ticket: i32) -> i32 = "bbvt_submit"
+    @target(os = "macos") fn wait(s: Session) -> i32 = "bbvt_wait"
+    @target(os = "macos") fn take(s: Session, ticket: u64) -> Option<Pixel> = "bbvt_take"
+    @target(os = "macos") fn retain(b: Pixel) = "bbvt_retain"
+    @target(os = "macos") fn release(b: Pixel) = "bbvt_release"
+    @target(os = "macos") fn planar(b: Pixel, mut d: [u8], luma: i32) -> i32 = "bbvt_planar"
+    @target(os = "macos") fn lock(b: Pixel, luma: i32) -> i32 = "bbvt_lock"
+    @target(os = "macos") fn rows(b: Pixel, plane: u64, first: u64, mut d: [u8]) -> i32 = "bbvt_rows"
+    @target(os = "macos") fn unlock(b: Pixel) -> i32 = "bbvt_unlock"
+    @target(os = "macos") fn cache() -> Option<CacheHandle> = "bbvt_cache"
+    @target(os = "macos") fn flush_cache(c: CacheHandle) = "bbvt_flush_cache"
+    @target(os = "macos") fn drop_cache(c: CacheHandle) = "bbvt_drop_cache"
+    @target(os = "macos") fn texture(c: CacheHandle, b: Pixel, plane: u64) -> Option<TextureHandle> = "bbvt_texture"
+    @target(os = "macos") fn metal(t: TextureHandle) -> u64 = "bbvt_metal"
+    @target(os = "macos") fn drop_texture(t: TextureHandle) = "bbvt_drop_texture"
+}
+
+fn why() -> hevc.Bad needs { Native } {
+    if std.os.target() is .MacOs {
+        let buf = Vec.filled<u8>(256, 0)
+        let n = Native.error(mut buf)
+        return hevc.Bad { why: std.text.from_utf8_lossy(buf[0..n]) }
+    }
+    hevc.Bad { why: "VideoToolbox hardware decoding requires macOS" }
+}
+
+fn start(c: Config) -> Session needs { Native } fails { hevc.Bad } {
+    if std.os.target() is .MacOs {
+        if Native.open(c.format, c.sets[0], c.sets[1], c.sets[2]) is .Some(s) { return s }
+    }
+    fail why()
+}
+
+/// A hardware-decoded, IOSurface-backed, bi-planar 4:2:0 frame. The luma
+/// plane is followed by interleaved CbCr. 10-bit samples occupy the high
+/// bits of each 16-bit word. The frame is borrowed during the callback.
+pub struct Frame {
+    priv image: std.sync.Shared<Pixel>
+    pub width: u64
+    pub height: u64
+    pub depth: u64
+    pub full_range: bool
+}
+
+priv fn Frame.pixel(f: Frame) -> Pixel { f.image.with { b => b } }
+
+/// A borrowed CVPixelBufferRef for native code, valid while the Frame lives.
+/// Use CVMetalTextureCacheCreateTextureFromImage on each plane.
+pub fn Frame.pixel_buffer(f: Frame) -> u64 { f.pixel().raw }
+
+/// Keep the surface alive for an asynchronous consumer. The caller must
+/// close this reference once the GPU finishes reading both planes.
+pub fn Frame.retain(f: Frame) -> Frame {
+    Frame { image: f.image.share(), width: f.width, height: f.height, depth: f.depth, full_range: f.full_range }
+}
+
+pub fn Frame.close(move f: Frame) needs { Native } {
+    let Frame { image, .. } = move f
+    std.sync.Shared.release_with(move image) { move b => if std.os.target() is .MacOs { Native.release(b) } }
+}
+
+/// Overwrite a reusable buffer with Y, Cb, Cr, or just Y. As in
+/// hevc.Frame.write, 10-bit output uses the low bits of little-endian words.
+pub fn Frame.planar(f: Frame, mut bytes: Vec<u8>, luma: bool = false) needs { Native } fails { hevc.Bad } {
+    let n = f.width * f.height * (if f.depth == 10 { 2 } else { 1 })
+    let size = if luma { n } else { n + n / 2 }
+    if bytes.len() != size { bytes.resize_u8(size, 0) }
+    if std.os.target() is .MacOs {
+        if Native.planar(f.pixel(), mut bytes, if luma { 1 } else { 0 }) != 0 { return }
+    }
+    fail why()
+}
+
+/// Stream the same planar bytes for a writer or checksum. Each borrowed
+/// slice contains whole rows of one component. Unlock even on a sink error.
+@inline
+pub fn Frame.chunks(f: Frame, mut scratch: Vec<u8>, see: ([u8]) -> () fails E) needs { Native } fails { hevc.Bad, E } {
+    if std.os.target() is .MacOs {
+        let b = f.pixel()
+        if Native.lock(b, 0) == 0 { fail why() }
+        let locked = true
+        defer if locked { let _ = Native.unlock(b) }
+        let row = f.width * (if f.depth == 10 { 2 } else { 1 })
+        let capacity = std.num.min(1048576u64, row * f.height)
+        if scratch.len() < capacity { scratch.resize_u8(capacity, 0) }
+        for plane in 0..3u64 {
+            let width = if plane == 0 { row } else { row / 2 }
+            let height = if plane == 0 { f.height } else { f.height / 2 }
+            let first: u64 = 0
+            while first < height {
+                let count = std.num.min(capacity / width, height - first)
+                let n = count * width
+                if Native.rows(b, plane, first, mut scratch[..n]) == 0 { fail why() }
+                see(scratch[..n])?
+                first += count
+            }
+        }
+        locked = false
+        if Native.unlock(b) == 0 { fail why() }
+        return
+    }
+    fail why()
+}
+
+fn surface(s: Session, ticket: u64, fmt: Format) -> Frame needs { Native } fails { hevc.Bad } {
+    if std.os.target() is .MacOs {
+        if Native.take(s, ticket) is .Some(b) {
+            return Frame { image: std.sync.Shared.new(b), width: fmt.width, height: fmt.height, depth: fmt.depth, full_range: fmt.full == 1 }
+        }
+    }
+    fail why()
+}
+
+/// Create one cache on the system default Metal device and reuse it for
+/// all frames. Textures hold their own reference to the decoded surface.
+pub linear struct TextureCache { priv handle: CacheHandle }
+pub linear struct Texture { priv handle: TextureHandle, priv image: Pixel }
+
+pub fn TextureCache.new() -> TextureCache needs { Native } fails { hevc.Bad } {
+    if std.os.target() is .MacOs {
+        if Native.cache() is .Some(h) { return TextureCache { handle: h } }
+    }
+    fail why()
+}
+
+pub fn TextureCache.close(move c: TextureCache) needs { Native } {
+    let TextureCache { handle } = move c
+    if std.os.target() is .MacOs { Native.drop_cache(handle) }
+}
+
+/// Release unused cache entries, e.g. under memory pressure. Textures
+/// already handed to a command buffer keep their references.
+pub fn TextureCache.flush(mut c: TextureCache) needs { Native } {
+    if std.os.target() is .MacOs { Native.flush_cache(c.handle) }
+}
+
+/// Plane 0 is R8/R16 luma. Plane 1 is half-size RG8/RG16 CbCr. Both
+/// textures are unorm views of the source samples, with no range mapping.
+pub fn TextureCache.plane(mut c: TextureCache, f: Frame, i: u64) -> Texture needs { Native } fails { hevc.Bad } {
+    if std.os.target() is .MacOs {
+        if Native.texture(c.handle, f.pixel(), i) is .Some(t) {
+            Native.retain(f.pixel())
+            return Texture { handle: t, image: f.pixel() }
+        }
+    }
+    fail why()
+}
+
+/// Borrow the id<MTLTexture> as a native handle. Keep the Texture alive
+/// until the Metal command buffer completes.
+pub fn Texture.metal(t: Texture) -> u64 needs { Native } {
+    if std.os.target() is .MacOs { return Native.metal(t.handle) }
+    0
+}
+
+pub fn Texture.close(move t: Texture) needs { Native } {
+    let Texture { handle, image } = move t
+    if std.os.target() is .MacOs {
+        Native.drop_texture(handle)
+        Native.release(image)
+    }
+}

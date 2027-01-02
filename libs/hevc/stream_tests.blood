@@ -132,6 +132,8 @@ pub struct Form {
     dependent: bool = false
     /// Display information that lacks a flag, as an old encoder wrote it.
     odd_display: bool = false
+    /// Write a full-range colour description and chroma locations (E.2.1).
+    locations: Option<[u64; 2]> = .None
 }
 
 priv fn unit(mut p: Pen, kind: u64) { p.bits(16, (kind << 9) | 1) }
@@ -180,13 +182,28 @@ priv fn sets(f: Form, mut out: Vec<u8>) {
     p.bits(1, 0)
     p.ue(0)
     p.bits(3, 0)
-    p.bits(1, if f.odd_display { 1 } else { 0 })
+    p.bits(1, if f.odd_display || f.locations.is_some() { 1 } else { 0 })
     if f.odd_display {
         // Seven flags instead of eight, then the time of a picture and three flags.
         p.bits(8, 1)
         p.bits(32, 2000)
         p.bits(32, 48000)
         p.bits(3, 0)
+    } else if f.locations is .Some(pair) {
+        // Square pixels, no overscan, video format 5, full range, and a
+        // colour description. Use distinct values to check field order.
+        p.bits(1, 1)
+        p.bits(8, 1)
+        p.bits(2, 1)
+        p.bits(3, 5)
+        p.bits(2, 3)
+        p.bits(8, 9)
+        p.bits(8, 16)
+        p.bits(8, 1)
+        p.bits(1, 1)
+        p.ue(pair[0])
+        p.ue(pair[1])
+        p.bits(6, 0)
     }
     p.bits(1, if f.extensions != 0 { 1 } else { 0 })
     if f.extensions != 0 { p.bits(8, f.extensions << 4) }
@@ -370,6 +387,24 @@ pub fn setup_of(f: Form) -> Setup fails { Bad } {
     }
     if s is .Some(a) { if p is .Some(b) { return Setup.new(a, b)? } }
     fail Bad { why: "no parameter sets" }
+}
+
+test "the SPS distinguishes omitted colour information from signalled values" {
+    let a = setup_of(Form {})?
+    assert a.sequence.signal_complete && a.sequence.full_range.is_none()
+    assert a.sequence.primaries == 2 && a.sequence.transfer == 2
+    assert a.sequence.matrix.is_none() && a.sequence.chroma_location.is_none()
+    for pair in [[0u64, 0], [1, 1], [2, 5]] {
+        let b = setup_of(Form { locations: .Some(pair) })?
+        let s = b.sequence
+        assert s.signal_complete && s.full_range == .Some(true)
+        assert s.primaries == 9 && s.transfer == 16 && s.matrix == .Some(1)
+        let .Some(loc) = s.chroma_location else { assert false; return }
+        assert loc[0] == pair[0] && loc[1] == pair[1]
+    }
+    // An invalid second location must never invent a complete pair.
+    let bad = setup_of(Form { locations: .Some([0, 6]) })?
+    assert !bad.sequence.signal_complete && bad.sequence.chroma_location.is_none()
 }
 
 test "an explicit HEVC track is an absolute index and survives a restart" {

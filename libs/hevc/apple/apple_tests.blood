@@ -1,0 +1,146 @@
+namespace hevc.apple
+
+// Synthetic hvcC from FFmpeg testsrc2=s=320x192:r=24:d=5, libx265
+// -preset fast -pix_fmt yuv420p -x265-params
+// pools=2:frame-threads=2:bframes=4:b-adapt=0:keyint=24:min-keyint=24:scenecut=0:open-gop=1
+// Only the VPS, SPS and PPS arrays are kept (ISO/IEC 14496-15).
+priv const TV: str = "0101600000009000000000003cf000fcfdf8f800000f03a00001001840010c01ffff01600000030090000003000003003c959809a10001002a42010101600000030090000003000003003ca00a080c165959a4932bc05a020000030002000003003010a2000100074401c172b46240"
+// Same source with -color_range pc -colorspace bt709.
+priv const PC: str = "0101600000009000000000003cf000fcfdf8f800000f03a00001001840010c01ffff01600000030090000003000003003c959009a10001002d42010101600000030090000003000003003ca00a080c16595924932bc05b810100820000030002000003003010a2000100074401c172b46240"
+
+test "request the SPS range and refuse a contradictory container flag" {
+    let a = config(std.text.from_hex(TV)?, .None, 24000)?
+    let d = std.text.from_hex(PC)?
+    let b = config(d, .None, 30000)?
+    assert a.format.full == 0 && b.format.full == 1 && b.format.scale == 30000
+    assert a.format.width == 320 && a.format.height == 192 && a.format.depth == 8
+    assert (try config(d, .Some(false), 30000)).is_err()
+    assert (try config(d, .Some(true), 30000)).is_ok()
+    assert (try config(std.text.from_hex(TV)?, .Some(true), 24000)).is_err()
+}
+
+test "a partial colour description cannot choose a hardware pixel format" {
+    // End the 45-byte SPS after 31 bytes, leaving the complete PPS.
+    let d = std.text.from_hex("${PC[..110]}001f${PC[114..176]}${PC[204..]}")?
+    let .Err(hevc.Bad { why }) = try config(d, .None, 24000) else { assert false; return }
+    assert why == "incomplete HEVC colour information"
+}
+
+test "an omitted video signal type infers video range" {
+    // TV with video_signal_type_present_flag cleared and its five
+    // dependent bits removed (H.265 E.2.1). Regenerate alignment bits.
+    let d = std.text.from_hex("0101600000009000000000003cf000fcfdf8f800000f03a00001001840010c01ffff01600000030090000003000003003c959809a10001002842010101600000030090000003000003003ca00a080c165959a4932bc04040000003004000000602a2000100074401c172b46240")?
+    assert config(d, .None, 24000)?.format.full == 0
+    assert (try config(d, .Some(true), 24000)).is_err()
+}
+
+test "check all nclx range flags including one after a colour profile" {
+    let profile = "0000000c636f6c7270726f66"
+    let tv = "00000013636f6c726e636c7800010001000100"
+    let pc = "00000013636f6c726e636c7800010001000180"
+    let a = std.text.from_hex("${profile}${pc}${pc}")?
+    let b = std.text.from_hex("${profile}${pc}${tv}")?
+    assert sample_range(a, mp4.Span { len: a.len() })? == .Some(true)
+    assert (try sample_range(b, mp4.Span { len: b.len() })).is_err()
+    assert (try sample_range(a, mp4.Span { len: a.len() - 1 })).is_err()
+}
+
+test "a PPS must parse and reference the configured SPS" {
+    let d = std.text.from_hex(TV)?
+    // Replace ue(0), ue(0) with ue(0), ue(1). The new bits fit in the padding.
+    let p = std.text.from_hex("a05cad1890")?
+    for i in 0..p.len() { d[d.len() - p.len() + i] = p[i] }
+    let .Err(hevc.Bad { why }) = try config(d, .None, 1) else { assert false; return }
+    assert why == "the HEVC picture refers to a missing sequence"
+    for i in 0..p.len() { d[d.len() - p.len() + i] = 0 }
+    assert (try config(d, .None, 1)).is_err()
+}
+
+test "every prefix of a truncated hvcC is refused" {
+    let d = std.text.from_hex(TV)?
+    for i in 0..d.len() { assert (try config(d[..i], .None, 1)).is_err() }
+    d[21] = 2
+    assert (try config(d, .None, 1)).is_err()
+}
+
+test "validate hidden packets and random access before hardware submission" {
+    let c = config(std.text.from_hex(TV)?, .None, 24000)?
+    // Only the NAL headers and the first slice bit are used here.
+    assert c.picture([0,0,0,3,42,1,128], true)? == 21
+    assert c.picture([0,0,0,3,2,1,128], false)? == 1
+    assert (try c.picture([0,0,0,3,2,1,128], true)).is_err()
+    assert (try c.picture([0,0,0,4,42,1,128], true)).is_err()
+    assert (try c.picture([0,0,0,3,42,1,0], true)).is_err()
+    assert (try c.picture([0,0,0,3,42,9,128], true)).is_err()
+    assert (try c.picture([0,0,0,3,42,1,128,0,0,0,3,2,1,128], false)).is_err()
+    assert (try c.picture([0,0,0,3,66,1,128,0,0,0,3,42,1,128], true)).is_err()
+    assert c.picture([0,0,0,3,42,1,128,0,0,0,3,42,1,0], true)? == 21
+}
+
+test "reordered packets go to the requested display positions within this edit" {
+    let p = mp4.Part { first: 0, last: 5, from: 20, to: 51, shift: -10 }
+    let s = hevc.Schedule { track: 2, scale: 24000, times: [0, 10, 20, 30, 40] }
+    let wanted: Vec<u64> = [0, 1, 3, 4]
+    assert ticket(s, p, wanted, 1, 10) == .None
+    assert ticket(s, p, wanted, 1, 50) == .Some(3)
+    assert ticket(s, p, wanted, 1, 20) == .Some(1)
+    assert ticket(s, p, wanted, 1, 30) == .None
+    assert ticket(s, p, wanted, 2, 40) == .Some(2)
+    assert ticket(s, p, [], 2, 40) == .Some(3)
+    assert ticket(s, p, [], 2, 60) == .None
+}
+
+test "sparse indices can span a long gap without an unbounded surface queue" {
+    let p = mp4.Part { first: 0, last: 90, from: 0, to: 90, shift: 0 }
+    let s = hevc.Schedule { track: 0, scale: 1, times: [i.to_i64() for i in 0..90u64] }
+    assert ticket(s, p, [0, 89], 0, 89) == .Some(1)
+    // A reference for the next GOP can arrive while earlier pictures
+    // wait for display. The distance to its index is not a slot count.
+    assert ticket(s, p, [], 1, 25) == .Some(25)
+    assert ticket(s, p, [], 2, 33) == .Some(33)
+}
+
+test "prefetch across a deep reorder keeps the pictures in distinct slots" {
+    let w = Window {}
+    let owners: Vec<u64> = []
+    // Retain pictures 1 through 13, then 25 before 14 through 24.
+    // 1 and 25 used to collide in the same slot.
+    for i in 0..26u64 { owners.push(0) }
+    for i in [12u64, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 13, 25] {
+        owners[i] = w.reserve(i)?
+    }
+    assert owners[1] != owners[25]
+    assert (try w.reserve(25)).is_err()
+    assert (try w.take(1)).is_err()
+    w.ready = w.sent
+    for i in 1..14u64 { assert w.take(i)? == owners[i] }
+    for i in 14..25u64 { owners[i] = w.reserve(i)? }
+    assert (try w.take(14)).is_err()
+    w.ready = w.sent
+    for i in 14..26u64 { assert w.take(i)? == owners[i] }
+    assert w.sent == 0 && w.ready == 0
+    for i in 0..24u64 { let _ = w.reserve(i)? }
+    assert (try w.reserve(24)).is_err()
+}
+
+test "a small prefetch group still permits long reference-only seeks" {
+    for n in [1u64, 3, 6] {
+        assert !batch_filled(n, n - 1, true, 0)
+        assert batch_filled(n, n, true, 0)
+        assert !batch_filled(n, n, false, 0)
+        assert batch_filled(n, n, false, 8388608)
+        assert !batch_filled(n, 23, false, 8388607)
+        assert batch_filled(n, 24, false, 0)
+    }
+}
+
+test "a batch outside 1 to 6 fails before opening the decoder" {
+    provide { Native } {
+        let m = mp4.Movie { size: 0, brand: 0, head: std.bytes.Bytes.new(), tracks: [] }
+        for n in [0u64, 7, std.u64.MAX] {
+            let result = try extract_batched(m, [], [0], [], n) { _, _ => assert false }
+            let .Err(hevc.Bad { why }) = result else { assert false; return }
+            assert why == "VideoToolbox batch must be 1 to 6"
+        }
+    }
+}

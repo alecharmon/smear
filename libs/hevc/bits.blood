@@ -81,7 +81,7 @@ pub fn Reader.more(r: Reader) -> bool { r.at < r.end }
 
 /// Copies the NAL unit `src` to `out` without its emulation prevention bytes: 0 0 3 becomes 0 0. At most `most` bytes of
 /// `src` are read.
-priv fn unescape(src: [u8], most: u64, mut out: std.bytes.Bytes) {
+pub fn unescape(src: [u8], most: u64, mut out: std.bytes.Bytes) {
     out.clear()
     let n = if src.len() < most { src.len() } else { most }
     let from: u64 = 0
