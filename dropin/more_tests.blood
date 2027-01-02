@@ -133,3 +133,11 @@ test "the shape of a pixel follows the size of the picture" {
     provide { std.tasks.PoolTasks } { p.make([0u8; 12], mut out)? }
     assert std.bytes.eq(out.view_of()[33..54], b"\x00\x00\x00\x09pHYs\x00\x00\x00\xE0\x00\x00\x00\xE1\x00\xCC\x43\xFF\x1D")
 }
+
+test "a track without a language keeps the mark of its format" {
+    for code in [0x55C4u64, 0x7FFF] {
+        assert language_in(code, "mov") == 0x7FFF
+        for format in ["mp4", "ipod"] { assert mp4.language(language_in(code, format)) == "und" }
+    }
+    for format in ["mov", "mp4"] { assert mp4.language(language_in(0x15C7, format)) == "eng" }
+}

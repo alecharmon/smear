@@ -586,7 +586,7 @@ pub fn copy_movie(mut c: Command, format: str, place: str, p: Pulse, named: bool
     let old = m.brand == mp4.QUICKTIME || m.brand == 0
     if old && format != "mov" { for p in picks { plain_name(mut m, p.number) } }
     // No language is the word `und` in MP4 and a number of its own in QuickTime.
-    if format == "mov" { for t in mut m.tracks { if t.language == 0x55C4 { t.language = 0x7FFF } } }
+    for t in mut m.tracks { t.language = language_in(t.language, format) }
     m.brand = mp4.tag(match format { "mov" => "qt  ", "ipod" => "M4A ", _ => "isom" })
     let look = mp4.Look { timescale: 1000, titles: true }
     told.heads = say_copy(p, move pages, picks, format, c.outputs[0].name, .None, "", "", [], carry.none)
@@ -597,6 +597,9 @@ pub fn copy_movie(mut c: Command, format: str, place: str, p: Pulse, named: bool
     told.size = .Some((std.sys.Fs.stat(place) catch { _ => fail hand("the output cannot be written") }).len)
     told
 }
+
+/// The number of a language in a file of this format.
+fn language_in(code: u64, format: str) -> u64 { if code != 0x55C4 && code != 0x7FFF { code } else if format == "mov" { 0x7FFF } else { 0x55C4 } }
 
 /// QuickTime writes the name of a track with its length in front, ISO files write it with a zero behind it.
 priv fn plain_name(mut m: mp4.Movie, track: u64) {
