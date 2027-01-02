@@ -776,7 +776,11 @@ pub fn sound_job(mut c: Command, w: Wish, format: str, place: str, mut what: str
     change.late = part.skip is .Some(_) && g.rate != s.rate
     let count = if change.late { g.rate } else { s.rate }
     change.from = samples_of(from, count)
-    if part.long is .Some(us) { change.long = .Some(samples_of(us, count)) }
+    if part.long is .Some(us) {
+        change.long = .Some(samples_of(us, count))
+        // An end behind the input counts samples of the output. Cut before the new rate, the last one can be one too many.
+        if part.late && !change.late && g.rate != s.rate && s.packets is .None { change.output_limit = .Some(samples_of(us, g.rate)) }
+    }
     if s.packets is .Some(p) && (from != 0 || part.long is .Some(_) || part.seek is .Some(_)) {
         if part.seek is .Some(_) && part.skip is .Some(_) { fail hand("two sound seeks") }
         if g.rate != s.rate && g.rate != 16000 { fail hand("resampling a packet cut to ${g.rate} Hz") }

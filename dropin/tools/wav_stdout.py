@@ -70,6 +70,15 @@ with tempfile.TemporaryDirectory() as work:
     pairs = list(zip(array.array("h", pcm), array.array("h", samples)))
     assert sum(a * a for a, b in pairs) > 100000 * sum((a - b) ** 2 for a, b in pairs)
 
+    # An output limit counts samples of the new rate, rounded once.
+    tone = root / "tone.wav"
+    run(ff, "-f", "lavfi", "-i", "sine=r=44100:d=2", tone)
+    for end, rate, count in (("1.00003", "16000", 16000), ("0.33333", "16000", 5333), ("1.00003", "48000", 48001)):
+        args = ("-i", tone, "-t", end, "-ar", rate, "-f", "wav", "-")
+        for program in (smear, ff):
+            _, _, samples = chunks(run(program, *args))
+            assert len(samples) == 2 * count, (program, end, rate, len(samples))
+
     if os.name == "posix":
         # Close the reader before launch, so the first write always gets EPIPE.
         r, w = os.pipe()
