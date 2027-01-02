@@ -146,13 +146,25 @@ priv fn opus_track(f: mkv.File, mut c: Command, mut page: Page) -> u64 fails { H
     audio
 }
 
-/// A single comment page with the title and language, if present.
-priv fn opus_tags(f: mkv.File, t: mkv.Track, mut line: Line) -> std.bytes.Bytes fails { Hand } {
+/// A single comment page with the title and language, if present, and the tags of the file.
+priv fn opus_tags(f: mkv.File, t: mkv.Track, more: Vec<(str, str)>, mut line: Line) -> std.bytes.Bytes fails { Hand } {
     if t.language.len() > 128 || t.name.len() > 8192 || f.title.len() > 8192 { fail hand("the Opus tags are too long") }
     if t.language != "und" && t.language != "" { line.language = t.language.clone() }
     let title = if t.name != "" { t.name.clone() } else { f.title.clone() }
-    if title != "" { line.tags.push(("title", title)) }
+    if title != "" { line.tags.push(("title", title.clone())) }
     if line.language != "" { line.tags.push(("language", line.language.clone())) }
+    for (name, value) in more {
+        if name == "TITLE" && title != "" { continue }
+        // RFC 7845, 5.2: a name is printable ASCII without the sign that ends it.
+        let letters: [u8] = name
+        if letters.is_empty() { fail hand("an Opus tag without a name") }
+        for x in letters { if x < 32 || x > 125 || x == '=' { fail hand("a name of a tag that Opus does not have") } }
+        line.tags.push((name.clone(), value.clone()))
+    }
+    let size: u64 = 17
+    for (name, value) in line.tags { size += 5 + name.len() + value.len() }
+    // One page holds 255 pieces of 255 bytes, and the last one must be shorter.
+    if size >= 255 * 255 { fail hand("the Opus tags are too long") }
     let tags = std.bytes.Bytes.new()
     tags.push_str("OpusTags")
     tags.push_u32_le(5)
@@ -188,7 +200,9 @@ priv fn copy_webm_opus(fd: std.os.Fd, out: std.os.Fd, f: mkv.File, audio: u64, m
     let .Some(base) = f.begin else { fail odd }
     if base > 2000 || (base.to_i64() + first != 0 && base.to_i64() + first != delay) { fail odd }
     page.lines[audio] = opus_line(setup, head.len())?
-    let tags = opus_tags(f, t, mut page.lines[audio])?
+    let found = tags_of_matroska(fd, f.size, "")?
+    if found.odd == "a text that is not UTF-8" { fail hand(found.odd) }
+    let tags = opus_tags(f, t, found.raw, mut page.lines[audio])?
     let sums = opus.checksum_tables()
     let serial = 0x536D6561u32
     let bytes = std.bytes.Bytes.new()

@@ -17,6 +17,8 @@ pub struct Tags {
     pub quicktime: bool = false
     /// All texts that ffmpeg shows, in the order of the file and under its names, for [[Page]].
     pub said: Vec<(str, str)> = []
+    /// The texts of a Matroska file as they stand there, known here or not.
+    pub raw: Vec<(str, str)> = []
 }
 
 /// The name that ffmpeg has for a text.

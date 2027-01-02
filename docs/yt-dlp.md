@@ -38,8 +38,8 @@ as FFmpeg does, and keeps honoring `+faststart` for those three.
 Smear can copy a whole mono or stereo Opus track from WebM with optional
 VP8, VP9 or AV1 video, or from a single Ogg Opus stream. It keeps the
 Opus header, including gain and pre-skip, and uses WebM’s final padding
-to preserve the original sample count. WebM comments are limited to
-title and language. Multiple audio tracks, cuts, gaps and unsupported
+to preserve the original sample count. The title, the
+language and the tags of the whole WebM file become comments. Multiple audio tracks, cuts, gaps and unsupported
 layouts go to FFmpeg.
 
 If the source contains AAC, making an Opus file requires an encode.

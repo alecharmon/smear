@@ -52,7 +52,7 @@ priv fn elements(d: [u8], from: u64, to: u64) -> Vec<mkv.Element> {
 }
 
 /// The metadata for the whole of a Matroska file (RFC 9559, 5.1.8). Goes from one outer element to the next.
-priv fn tags_of_matroska(fd: std.os.Fd, size: u64, title: str, verify: bool = false) -> Tags needs { std.sys.Fs } fails { Hand } {
+fn tags_of_matroska(fd: std.os.Fd, size: u64, title: str, verify: bool = false) -> Tags needs { std.sys.Fs } fails { Hand } {
     let t = Tags {}
     let room = MOST_TAGS
     if title != "" { t.add(.Title, title) }
@@ -117,6 +117,7 @@ priv fn read_matroska_tags(d: [u8], mut t: Tags) {
             if name == "PART_NUMBER" { known = .Some(.Track) }
             if name == "DATE_RELEASED" { known = .Some(.Date) }
             if name == "ENCODER" || name.starts_with("MAJOR_BRAND") || name.starts_with("MINOR_VERSION") || name.starts_with("COMPATIBLE_BRANDS") || name == "DURATION" { continue }
+            t.raw.push((name.clone(), text.clone()))
             if known is .Some(k) { t.add(k, text) } else { t.odd = "the tag $name" }
         }
     }

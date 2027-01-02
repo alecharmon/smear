@@ -90,6 +90,20 @@ def extract(binary):
         assert ff('-i', 'direct.opus', '-f', 's16le', '-') == ff('-i', 'clip.opus', '-f', 's16le', '-')
 
 
+def tags(binary):
+    texts = {'title': 'Morning', 'artist': 'Someone', 'album': 'Grüße', 'date': '2026', 'mood': 'calm'}
+    meta = [x for k, v in texts.items() for x in ('-metadata', f'{k}={v}')]
+    ff('-f', 'lavfi', '-i', 'sine=r=48000:d=1', '-c:a', 'libopus', *meta, 'tags.webm')
+    args = ['-i', 'tags.webm', '-vn', '-acodec', 'copy']
+    p = run(binary, '-y', *args, 'tags.opus', env=dict(os.environ, SMEAR_USE='ours', SMEAR_SAY='1'))
+    assert b'smear: done by smear: copied' in p.stderr, p.stderr[-500:]
+    ff(*args, 'ref.opus')
+    for name in ('tags.opus', 'ref.opus'):
+        found = json.loads(run('ffprobe', '-v', 'error', '-show_entries', 'stream_tags', '-of', 'json', name).stdout)
+        found = {k.lower(): v for k, v in found['streams'][0]['tags'].items()}
+        assert {k: found.get(k) for k in texts} == texts, (name, found)
+
+
 def boundaries(binary):
     ff('-i', 'audio.webm', '-map', '0:a', '-map', '0:a', '-c', 'copy', 'two.webm')
     ff('-i', 'audio.webm', '-ac', '2', '-c:a', 'vorbis', '-strict', 'experimental', 'vorbis.webm')
@@ -155,5 +169,6 @@ if __name__ == '__main__':
         check(binary, 'aligned', 5448, 2, 20, False)
         check(binary, 'many', 53761, 2, 2.5, False, 256)
         extract(binary)
+        tags(binary)
         print('17 native copies passed: headers, ordered packets, timestamps and decoded PCM')
         boundaries(binary)
