@@ -103,7 +103,7 @@ priv fn mirror<T: std.Copy>(mut data: [T], gap: u64) {
     for i in 0..gap { let v = data[gap + 1 + i]; data[gap - 1 - i] = v }
 }
 
-priv fn fill_block<T: Real + std.Copy, V: Wide<T> + std.Copy>(p: Plan, f: Filter<T>, first: u64, count: u64, b: [u8], base: u64, mut d: Desk<T>, mut made: [u8]) {
+priv fn fill_block<T: Real + std.Copy + std.Storable, V: Wide<T> + std.Copy>(p: Plan, f: Filter<T>, first: u64, count: u64, b: [u8], base: u64, mut d: Desk<T>, mut made: [u8]) {
     let zero = Real.of<T>(0.0)
     let size = p.from.frame()
     let (lo, hi) = p.shape.span(first, count)

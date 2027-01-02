@@ -185,7 +185,7 @@ pub fn new_room<T: Real + std.Copy>(s: Shape, span: u64) -> Room<T> {
 
 /// Puts out[i], the half-rate sample in the middle of x[2 i] to x[2 i + 4 n - 2], for all of `out`.
 @inline(never)
-priv fn halve<T: Real + std.Copy, V: Wide<T> + std.Copy>(h: Halver<T>, x: [T], mut sides: [T], mut middles: [T], mut out: [T]) {
+priv fn halve<T: Real + std.Copy + std.Storable, V: Wide<T> + std.Copy>(h: Halver<T>, x: [T], mut sides: [T], mut middles: [T], mut out: [T]) {
     let n = h.taps.len()
     let count = out.len()
     let w = Wide.lanes<V>()
@@ -233,11 +233,11 @@ priv fn halve<T: Real + std.Copy, V: Wide<T> + std.Copy>(h: Halver<T>, x: [T], m
     }
 }
 
-priv fn copy_over<T: Real>(from: [T], mut to: [T]) { for i in 0..from.len() { to[i] = Real.value<T>(from[i]) } }
+priv fn copy_over<T: Real + std.Storable>(from: [T], mut to: [T]) { for i in 0..from.len() { to[i] = Real.value<T>(from[i]) } }
 
 /// Output samples `first` and following; `first` is a multiple of `up` when the rows are exact. `x` holds the input
 /// samples named by `span`, and is overwritten. `line` is room for one row.
-pub fn run<T: Real + std.Copy, V: Wide<T> + std.Copy>(s: Shape, f: Filter<T>, first: u64, mut x: [T], mut out: [T], mut room: Room<T>, mut line: Vec<T>) {
+pub fn run<T: Real + std.Copy + std.Storable, V: Wide<T> + std.Copy>(s: Shape, f: Filter<T>, first: u64, mut x: [T], mut out: [T], mut room: Room<T>, mut line: Vec<T>) {
     let len = x.len()
     for h in f.halvers {
         let n = (len + 3) / 2 - 2 * h.taps.len()
@@ -307,7 +307,7 @@ priv fn four<T: Real + std.Copy, V: Wide<T> + std.Copy>(h: [T], x: [T], step: u6
 }
 
 @inline(never)
-priv fn run_exact<T: Real + std.Copy, V: Wide<T> + std.Copy>(s: Shape, rows: [T], x: [T], mut out: [T]) {
+priv fn run_exact<T: Real + std.Copy + std.Storable, V: Wide<T> + std.Copy>(s: Shape, rows: [T], x: [T], mut out: [T]) {
     let n = s.taps
     let group = 4 * s.up
     let at: u64 = 0
@@ -329,7 +329,7 @@ priv fn run_exact<T: Real + std.Copy, V: Wide<T> + std.Copy>(s: Shape, rows: [T]
 
 /// Third-order interpolation (Lagrange) of the rows.
 @inline(never)
-priv fn run_between<T: Real + std.Copy, V: Wide<T> + std.Copy>(s: Shape, rows: [T], first: u64, x: [T], mut out: [T], mut line: Vec<T>) {
+priv fn run_between<T: Real + std.Copy + std.Storable, V: Wide<T> + std.Copy>(s: Shape, rows: [T], first: u64, x: [T], mut out: [T], mut line: Vec<T>) {
     let n = s.taps
     let start = first * s.down / s.up
     let zero: V = Wide.splat<V>(Real.of<T>(0.0))
