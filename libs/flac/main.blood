@@ -3,16 +3,16 @@ namespace flac
 
 const USAGE: str = """
     bbflac encode IN.wav [--level 0..8] [--no-md5] [--threads N] -o OUT.flac
-    bbflac decode IN.flac [--threads N] -o OUT.wav
+    bbflac decode IN.flac [--no-tags] [--threads N] -o OUT.wav
 
     encode takes WAV, RF64 and BW64 files with whole numbers of 8, 16, 24 or 32 bits and 1 to 8 channels. The file it writes
     has a seek table and the MD5 of the sound; --no-md5 leaves that out, which is quicker. decode checks the MD5 and all
-    other checksums, and leaves no file when one is wrong.
+    other checksums, and leaves no file when one is wrong. --no-tags leaves out the texts.
     The result does not depend on the number of threads.
     """
 
 /// What to do. `span` can only be changed by tests; it says how a file is cut for the threads, and must not change anything.
-pub struct Asked { encode: bool, input: str, output: str, level: u64 = 5, md5: bool = true, threads: u64, span: u64 = SPAN }
+pub struct Asked { encode: bool, input: str, output: str, level: u64 = 5, md5: bool = true, texts: bool = true, threads: u64, span: u64 = SPAN }
 
 priv fn whole_number(flag: str, v: str, lo: u64, hi: u64) -> u64 fails { Bad } {
     let n = std.num.parse_u64(v) catch { _ => fail Bad { why: "$flag needs a whole number from $lo to $hi" } }
@@ -34,6 +34,10 @@ priv fn read_flags(a: Vec<str>, width: u64) -> Asked fails { Bad } {
         }
         if f == "--no-md5" && q.encode {
             q.md5 = false
+            continue
+        }
+        if f == "--no-tags" && !q.encode {
+            q.texts = false
             continue
         }
         if i >= a.len() { fail Bad { why: "$f needs a value, or is not an option" } }
@@ -107,7 +111,7 @@ priv fn decode(q: Asked, input: std.os.Fd, mut lost: Vec<str>) needs { std.sys.F
 priv fn fill(input: std.os.Fd, i: Info, begin: u64, mask: u32, mut extra: Extra, output: std.os.Fd, q: Asked) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
     let shape = shape_of(i.depth)
     let f = Format { kind: shape.kind, channels: i.channels, rate: i.rate, mask }
-    let info = make_info(extra.tags, mut extra.lost)
+    let info = if q.texts { make_info(extra.tags, mut extra.lost) } else { [] }
     let depth = i.depth
     // Without a known length the header is written again at the end.
     let room = i.total == 0

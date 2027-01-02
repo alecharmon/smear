@@ -368,7 +368,8 @@ priv fn decode(s: Source, depth: u64, exact: bool, whole_end: bool, to: str) -> 
                 if form == "f32" { 32 } else { 16 }
             }
             .Flac => {
-                let _ = answer_of("flac", flac.command_line(["decode", s.path.clone(), "-o", to.clone()]))?
+                // [[write_sound]] adds the texts.
+                let _ = answer_of("flac", flac.command_line(["decode", "--no-tags", s.path.clone(), "-o", to.clone()]))?
                 s.depth
             }
             .Vorbis => {

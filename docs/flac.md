@@ -4,10 +4,10 @@
 
 ```
 bbflac encode IN.wav [--level 0..8] [--no-md5] [--threads N] -o OUT.flac     # level 5 without the option
-bbflac decode IN.flac [--threads N] -o OUT.wav
+bbflac decode IN.flac [--no-tags] [--threads N] -o OUT.wav
 ```
 
-`encode` takes WAV, RF64 and BW64 files with whole numbers of 8, 16, 24 or 32 bits, 1 to 8 channels, and any rate up to 1,048,575 Hz. The file gets a seek table with a point every ten seconds, the MD5 of the sound, the texts of the WAV file as tags, and 8 KB of free room for more tags. `decode` takes FLAC files with 4 to 32 bits and checks both checksums of every frame, the length, and the MD5. The exit status is 0, or 1 with a message, or 2 for no arguments. A failed run leaves no output file. What is not carried over is named on standard error, one line for each thing.
+`encode` takes WAV, RF64 and BW64 files with whole numbers of 8, 16, 24 or 32 bits, 1 to 8 channels, and any rate up to 1,048,575 Hz. The file gets a seek table with a point every ten seconds, the MD5 of the sound, the texts of the WAV file as tags, and 8 KB of free room for more tags. `decode` takes FLAC files with 4 to 32 bits and checks both checksums of every frame, the length, and the MD5; `--no-tags` leaves out the texts. The exit status is 0, or 1 with a message, or 2 for no arguments. A failed run leaves no output file. What is not carried over is named on standard error, one line for each thing.
 
 ## Limitations
 

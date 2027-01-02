@@ -70,6 +70,16 @@ with tempfile.TemporaryDirectory() as work:
     pairs = list(zip(array.array("h", pcm), array.array("h", samples)))
     assert sum(a * a for a, b in pairs) > 100000 * sum((a - b) ** 2 for a, b in pairs)
 
+    # The texts of a FLAC file stand in the WAV once.
+    flac = root / "song.flac"
+    run(ff, "-f", "lavfi", "-i", "sine=r=48000:d=0.1", "-metadata", "title=Morning", "-metadata", "artist=Someone", flac)
+    for extra in (), ("-af", "volume=0.5"), ("-ss", "0.05"):
+        for program in (smear, ff):
+            dest = root / "song.wav"
+            run(program, "-y", "-i", flac, *extra, dest)
+            blob = dest.read_bytes()
+            assert blob.count(b"Morning") == blob.count(b"Someone") == 1, (program, extra, blob.count(b"Morning"))
+
     if os.name == "posix":
         # Close the reader before launch, so the first write always gets EPIPE.
         r, w = os.pipe()
