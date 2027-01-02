@@ -91,6 +91,7 @@ pub fn plain_job(mut c: Command, w: Wish, format: str, place: str, mut what: str
         let .Some(k) = Pixels.named(form) else { fail hand("-pix_fmt $form out of $own") }
         if framed { fail hand("YUV4MPEG2 with -pix_fmt $form") }
         to.pixels = k
+        if k != .Gray { to.rgb_chroma = film.rgb_chroma(s, x, y, false) }
     }
     let (mark, bits) = mark_of(form)?
     let wanted = Wanted { from: (part.seek ?? 0) + (part.skip ?? 0), long: part.long, rate: f.rate, most }

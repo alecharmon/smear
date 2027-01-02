@@ -182,6 +182,21 @@ pub fn Film.check_part(f: Film, part: Span, mut w: Wanted, gif: bool) fails { Ha
     }
 }
 
+/// Where the colour samples lie when pictures of this kind become RGB with a new size.
+fn Film.rgb_chroma(f: Film, shown: Sheet, w: u64, h: u64, still: bool) -> Option<scale.Place> needs { std.sys.Env, std.sys.Fs } {
+    // A plain 8-bit picture bypasses the scaler.
+    let resized = shown.w != w || shown.h != h
+    if !resized && (shown.depth == 8 || shown.tall) { return .None }
+    // Only these tell the place in their headers; without it, it is the left one.
+    let codec = f.movie.tracks[f.track].codec
+    if codec != "h264" && codec != "hevc" { return .None }
+    // FFmpeg 9.1 honours it.
+    if installed_timing() == .Nearest {
+        return match f.looks.chroma_location { 0 => .Some(.Left), 1 => .Some(.Centre), _ => .None }
+    }
+    if still && resized && shown.depth == 8 && !shown.tall { .Some(.Centre) } else { .None }
+}
+
 /// When the first picture at or behind a time is shown, or the largest number.
 fn Film.first_from(f: Film, want: i64) -> i64 fails { Hand } {
     let first = std.i64.MAX

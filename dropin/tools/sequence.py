@@ -128,9 +128,37 @@ def check_glob(tool, root):
     run("*.png")
 
 
+def check_colour(tool, root):
+    """Resized frames of films have their colour at the same place as those of FFmpeg, alone, in a sequence and as raw pixels."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SMEAR_") and k != "FFREPORT"}
+    env.update(SMEAR_USE="ours", SMEAR_SAY="1")
+    version = subprocess.check_output(["ffmpeg", "-version"], text=True).split()[2]
+    if not version.startswith("9."):
+        return
+    films = [("h264.mp4", "yuv420p", "libx264"), ("tall.mp4", "yuv422p", "libx264")]
+    for name, form, codec in films:
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=160x120:r=25:d=0.2",
+                        "-pix_fmt", form, "-c:v", codec, root / name], check=True)
+        for size in ("81:61", "80:60", "240:180"):
+            for out in (["one.png"], ["many%03d.png"], ["-pix_fmt", "rgb24", "-f", "rawvideo", "raw.rgb"]):
+                seen = []
+                for program in (tool, "ffmpeg"):
+                    p = subprocess.run([program, "-v", "error", "-y", "-i", name, "-frames:v", "1", "-vf", "scale=" + size, *out],
+                                       cwd=root, env=env, capture_output=True, timeout=30)
+                    assert p.returncode == 0 and (program == "ffmpeg" or b"done by smear" in p.stderr), (name, size, out, p.stderr)
+                    made = root / out[-1].replace("%03d", "001")
+                    seen.append(made.read_bytes() if made.suffix == ".rgb" else subprocess.check_output(
+                        ["ffmpeg", "-v", "error", "-i", made, "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]))
+                a, b = seen
+                assert len(a) == len(b) > 0
+                error = sum(abs(x - y) for x, y in zip(a, b)) / len(a)
+                assert error < 1, (name, size, out, error)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         check(Path(sys.argv[1]).resolve(), Path(directory))
         if os.name == "posix":
             check_glob(Path(sys.argv[1]).resolve(), Path(directory))
+        check_colour(Path(sys.argv[1]).resolve(), Path(directory))
     print("PNG sequence checks passed")

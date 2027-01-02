@@ -878,17 +878,7 @@ pub fn picture_job(mut c: Command, w: Wish, place: str, mut what: str, mut batch
             to.w = x
             to.h = y
             if paper == .Webp { to.webp_level = .Graphics }
-            // A plain 8-bit still bypasses the scaler. When scaling to
-            // RGB, newer FFmpeg releases also honour left-sited 4:2:0.
-            let resized = shown.w != x || shown.h != y
-            if !many && paper == .Png && !shown.tall && (shown.depth == 10 || resized) {
-                let codec = film.movie.tracks[film.track].codec
-                if codec == "h264" || codec == "hevc" {
-                    if installed_timing() == .Nearest {
-                        to.rgb_chroma = match film.looks.chroma_location { 0 => .Some(.Left), 1 => .Some(.Centre), _ => .None }
-                    } else if resized && shown.depth == 8 { to.rgb_chroma = .Some(.Centre) }
-                }
-            }
+            if paper == .Png { to.rgb_chroma = film.rgb_chroma(shown, x, y, !many) }
             let wanted = Wanted { from: (part.seek ?? 0) + (part.skip ?? 0), long: part.long, rate: f.rate, most: limit }
             if tile is .Some(layout) {
                 let t = layout
