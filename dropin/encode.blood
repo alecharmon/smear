@@ -358,7 +358,8 @@ priv fn pack_movie(film: Film, input: mp4.Input, roll: Roll, r: Recipe, rate: Ra
         std.sys.Fs.close_quiet(move fd)
         inputs.push(own?)
         let n = roll.packets.len()
-        let takes: Vec<mp4.Take> = [mp4.Take { track: 0, packets: move packets, origins: [mp4.Origin { input: 0, until: n }], edits: [mp4.Edit { length: mp4.scale(n * d, 1000, scale)?, start: (roll.delay * d).to_i64(), rate: 0x10000 }] }]
+        let clock = if tune is .Copied(k) { clock_of([scale, film.movie.tracks[k].timescale]) } else { 1000 }
+        let takes: Vec<mp4.Take> = [mp4.Take { track: 0, packets: move packets, origins: [mp4.Origin { input: 0, until: n }], edits: [mp4.Edit { length: mp4.scale(n * d, clock, scale)?, start: (roll.delay * d).to_i64(), rate: 0x10000 }] }]
         let end = mp4.scale(last.to_u64() * d, 1_000_000, scale)?
         match tune {
             .None => ()
@@ -368,7 +369,7 @@ priv fn pack_movie(film: Film, input: mp4.Input, roll: Roll, r: Recipe, rate: Ra
                 let t = film.movie.tracks[k]
                 tracks.push(mp4.NewTrack { handler: mp4.AUDIO, timescale: t.timescale, language: t.language, entries: move entries })
                 let many = l.packets.len()
-                let (take, bytes, until) = take_of(move l, 1, 0, many, 0)?
+                let (take, bytes, until) = take_of(move l, 1, 0, many, 0, clock)?
                 take.origins = [mp4.Origin { input: 1, until: take.packets.len() }]
                 told.audio = bytes
                 end = std.num.max(end, std.num.max(until, 0).to_u64())
@@ -390,7 +391,7 @@ priv fn pack_movie(film: Film, input: mp4.Input, roll: Roll, r: Recipe, rate: Ra
         let user = tags.for_movie()
         new.user = mp4.Span { at: new.head.len(), len: user.len() }
         new.head.push_bytes(user)
-        mp4.write_file(inputs, new, move takes, mp4.Look { timescale: 1000, titles: true, turns: true }, place)?
+        mp4.write_file(inputs, new, move takes, mp4.Look { timescale: clock, titles: true, turns: true }, place)?
         told.until = .Some(end)
         told.size = size_of_new(place)?
     } catch {

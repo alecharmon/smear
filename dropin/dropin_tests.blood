@@ -984,3 +984,25 @@ test "only a single indexed picture map selects among several video tracks" {
         assert (try picture_map([s.clone()], true)).is_err()
     }
 }
+
+test "a copy keeps the last samples of a sound" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, mp4.Blocks.No } {
+        // 54441 samples at 44100 Hz are 1234.49 ms.
+        std.sys.Fs.write("raw", Vec.filled<u8>(550, 7))?
+        let m = mp4.Movie.made([mp4.NewTrack { handler: mp4.AUDIO, timescale: 44100, entries: [mp4.aac_entry([0x12u8, 0x10], 44100, 2)] }])
+        let packets: Vec<mp4.Packet> = []
+        for i in 0..55i64 { packets.push(mp4.Packet { dts: 1024 * i, pts: 1024 * i, duration: if i == 54 { 169 } else { 1024 }, size: 10, pos: 10 * i.to_u64(), key: true, entry: 1 }) }
+        let fd = std.sys.Fs.open("raw", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        mp4.write_file([mp4.Input.of("raw", fd)?], m, [mp4.Take { track: 0, packets: move packets, edits: [mp4.Edit { length: 54441, start: 1024, rate: 0x10000 }] }], mp4.Look { timescale: 44100 }, "sound.m4a")?
+        let (m, _) = open_movie("sound.m4a")?
+        let l = lane_of(m, Stream { input: 0, number: 0 })?
+        let (from, end, zero) = cut_lane(l, Span {}, .None)?
+        let clock = clock_of([m.tracks[0].timescale])
+        let (t, _, _) = take_of(move l, 0, from, end, zero, clock)?
+        assert clock == 44100 && t.edits.len() == 1 && t.edits[0].start == 1024 && t.edits[0].length == 54441
+    }
+    assert clock_of([30000, 44100]) == 4_410_000
+    // Without a common clock of a usual size, and for a track without one.
+    assert clock_of([99_999_989, 44100]) == 1000 && clock_of([0, 48000]) == 1000
+}

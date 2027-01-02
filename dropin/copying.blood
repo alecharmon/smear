@@ -374,8 +374,19 @@ priv fn key_of(m: mp4.Movie, s: Span) -> Option<f64> fails { Hand } {
     .None
 }
 
-/// Turns the packets of a lane into a track of the new file. Edits count in milliseconds, as those of ffmpeg do.
-priv fn take_of(move l: Lane, track: u64, from: u64, end: u64, zero: i64) -> (mp4.Take, u64, i64) fails { Hand } {
+/// The clock of a new file, in which the times of all its tracks are whole numbers, as with FFmpeg 9.1. In milliseconds the edit list would cut off the last samples of a sound.
+fn clock_of(scales: Vec<u64>) -> u64 {
+    let x: u64 = 1
+    for s in scales {
+        if s == 0 { return 1000 }
+        x = x / mp4.gcd(x, s) * s
+        if x > 100_000_000 { return 1000 }
+    }
+    x
+}
+
+/// Turns the packets of a lane into a track of the new file. Edits count in units of `clock`.
+fn take_of(move l: Lane, track: u64, from: u64, end: u64, zero: i64, clock: u64) -> (mp4.Take, u64, i64) fails { Hand } {
     let packets: Vec<mp4.Packet> = l.packets.slice(from, end)
     let (low, high) = (std.i64.MAX, std.i64.MIN)
     let size: u64 = 0
@@ -392,12 +403,12 @@ priv fn take_of(move l: Lane, track: u64, from: u64, end: u64, zero: i64) -> (mp
     let edits: Vec<mp4.Edit> = []
     let shown = std.num.max(first, 0)
     try {
-        let pause = mp4.scale(shown.to_u64() * 1000 / l.scale, 1, 1)?
+        let pause = mp4.scale(shown.to_u64() * clock / l.scale, 1, 1)?
         if pause > 0 { edits.push(mp4.Edit { length: pause, start: -1, rate: 0x10000 }) }
         // Where the shown part begins, counted from the decode time of the first packet.
         let start = shown + zero - l.shift - packets[0].dts
         let bump: i64 = if start < 0 { - start } else { 0 }
-        let length = std.num.max(mp4.scale((last - shown).to_u64(), 1000, l.scale)?, 1)
+        let length = std.num.max(mp4.scale((last - shown).to_u64(), clock, l.scale)?, 1)
         edits.push(mp4.Edit { length, start: start + bump, rate: 0x10000 })
         // The time that is told at the end is that of decoding the last packet.
         let at = packets[packets.len() - 1].dts + l.shift - zero
@@ -462,7 +473,9 @@ pub fn copy_movies(mut c: Command, format: str, place: str, p: Pulse, texts: boo
     let fragments = false
     for m in movies { if m.has_moofs || m.fragmented { fragments = true } }
     if fragments && texts { fail hand("subtitles beside a file in fragments") }
-    let timescale = if fragments { merge_scale(movies, picks, format)? } else { 1000 }
+    let timescale = if fragments { merge_scale(movies, picks, format)? }
+        // Titles that become tracks count in milliseconds.
+        else if texts { 1000 } else { clock_of([movies[x.input].tracks[x.number].timescale for x in picks]) }
     check_format([mp4.tag_text(movies[x.input].tracks[x.number].format) for x in picks if scripts[x.input] is .None], format)?
     let told = Told { format: format.clone() }
     // Where the tracks of each file begin in the list of all.
@@ -507,7 +520,7 @@ pub fn copy_movies(mut c: Command, format: str, place: str, p: Pulse, texts: boo
         } else {
             let l = lane_of(movies[i], Stream { input: 0, number: pick.number })?
             let (from, end, zero) = cut_lane(l, Span {}, .None)?
-            take_of(move l, first[i] + pick.number, from, end, zero)?
+            take_of(move l, first[i] + pick.number, from, end, zero, timescale)?
         }
         t.origins = [mp4.Origin { input: i, until: t.packets.len() }]
         copied.push(.Some(move t))
@@ -567,6 +580,7 @@ pub fn copy_movie(mut c: Command, format: str, place: str, p: Pulse, named: bool
     let takes: Vec<mp4.Take> = []
     let told = Told { format: format.clone() }
     // Of several tracks with text only the first is shown without being asked for; the others keep the mark that they have.
+    let clock = clock_of([m.tracks[p.number].timescale for p in picks])
     let texts: u64 = 0
     for p in picks {
         if kind_of(m.tracks[p.number]) != .Text { continue }
@@ -578,7 +592,7 @@ pub fn copy_movie(mut c: Command, format: str, place: str, p: Pulse, named: bool
         let l = lane_of(m, p)?
         let kind = l.kind
         let (from, end, zero) = cut_lane(l, s, if kind == .Video { .None } else { key })?
-        let (t, size, last) = take_of(move l, p.number, from, end, zero)?
+        let (t, size, last) = take_of(move l, p.number, from, end, zero, clock)?
         takes.push(move t)
         if kind == .Video { told.video += size } else if kind == .Audio { told.audio += size } else { told.titles += size }
         told.until = .Some(std.num.max(told.until ?? 0, std.num.max(last, 0).to_u64()))
@@ -588,7 +602,7 @@ pub fn copy_movie(mut c: Command, format: str, place: str, p: Pulse, named: bool
     // No language is the word `und` in MP4 and a number of its own in QuickTime.
     if format == "mov" { for t in mut m.tracks { if t.language == 0x55C4 { t.language = 0x7FFF } } }
     m.brand = mp4.tag(match format { "mov" => "qt  ", "ipod" => "M4A ", _ => "isom" })
-    let look = mp4.Look { timescale: 1000, titles: true }
+    let look = mp4.Look { timescale: clock, titles: true }
     told.heads = say_copy(p, move pages, picks, format, c.outputs[0].name, .None, "", "", [], carry.none)
     try { save_movie([move input], m, move takes, look, place)? } catch {
         mp4.Bad { why } => fail hand(why)
