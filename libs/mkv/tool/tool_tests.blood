@@ -1,0 +1,145 @@
+/// Command-line tests for `bbmkv`.
+namespace mkv.tool
+
+/// An element with a size of eight bytes.
+fn el(id: u64, body: [u8]) -> Vec<u8> { sized(id, 0x0100_0000_0000_0000 | body.len(), body) }
+
+/// An element that does not say how long it is.
+fn open(id: u64, body: [u8]) -> Vec<u8> { sized(id, 0x01FF_FFFF_FFFF_FFFF, body) }
+
+fn sized(id: u64, size: u64, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for shift in [24u64, 16, 8, 0] {
+        if id >> shift > 0 { out.push_byte(((id >> shift) & 255).to_u8()) }
+    }
+    out.push_u64_be(size)
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+fn num(id: u64, x: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(x)
+    el(id, b)
+}
+
+fn real(id: u64, x: f64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(std.f64.to_bits(x))
+    el(id, b)
+}
+
+fn words(id: u64, s: str) -> Vec<u8> { el(id, std.bytes.of_str(s)) }
+
+fn glue(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.push_bytes(p) }
+    out
+}
+
+/// A block: relative time, flags and what follows.
+fn block(id: u64, track: u8, time: i64, flags: u8, data: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(track | 128)
+    b.push_u16_be((time & 0xFFFF).to_u16())
+    b.push_byte(flags)
+    b.push_bytes(data)
+    el(id, b)
+}
+
+fn simple(track: u8, time: i64, data: [u8]) -> Vec<u8> { block(0xA3, track, time, 0x80, data) }
+
+fn cluster(time: u64, parts: Vec<Vec<u8>>) -> Vec<u8> { el(mkv.CLUSTER, glue([num(0xE7, time), glue(parts)])) }
+
+/// A picture track with settings that are long enough.
+fn picture(more: Vec<Vec<u8>>) -> Vec<u8> {
+    let look = el(0xE0, glue([num(0xB0, 640), num(0xBA, 360)]))
+    el(0xAE, glue([num(0xD7, 1), num(0x83, 1), words(0x86, "V_MPEG4/ISO/AVC"), el(0x63A2, [1u8, 77, 0, 30, 255, 225, 0]), move look, glue(more)]))
+}
+
+/// A sound track with the number 2.
+fn sound(codec: str, settings: [u8], more: Vec<Vec<u8>>) -> Vec<u8> {
+    let look = el(0xE1, glue([real(0xB5, 48000.0), num(0x9F, 2)]))
+    el(0xAE, glue([num(0xD7, 2), num(0x83, 2), words(0x86, codec), el(0x63A2, settings), move look, glue(more)]))
+}
+
+fn aac(more: Vec<Vec<u8>>) -> Vec<u8> { sound("A_AAC", [0x11u8, 0x90], more) }
+
+fn opus_head() -> Vec<u8> {
+    let out = b"OpusHead\x01\x02\x38\x01\x80\xBB\x00\x00\x00\x00\x00".to_vec()
+    out
+}
+
+fn start() -> Vec<u8> { el(mkv.EBML, words(0x4282, "matroska")) }
+
+fn info() -> Vec<u8> { el(mkv.INFO, num(0x2AD7B1, 1_000_000)) }
+
+fn whole(tracks: Vec<Vec<u8>>, clusters: Vec<Vec<u8>>) -> Vec<u8> {
+    glue([start(), el(mkv.SEGMENT, glue([info(), el(mkv.TRACKS, glue(tracks)), glue(clusters)]))])
+}
+
+fn made(data: Vec<u8>) -> mkv.New needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    std.sys.Fs.write("t.mkv", data)?
+    let fd = std.sys.Fs.open("t.mkv", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let f = mkv.File.read(fd, .Convertible)?
+    mkv.convert(mut f)?
+}
+
+fn refusal(data: Vec<u8>) -> str needs { std.sys.Fs } {
+    try {
+        let _ = made(data)?
+        ""
+    } catch {
+        mp4.Bad { why } => why.clone(),
+        std.sys.IoError { .. } => "io",
+    }
+}
+
+test "bytes taken off the front come back" {
+    let packed = el(0x6D80, el(0x6240, el(0x5034, glue([num(0x4254, 3), el(0x4255, [7u8, 8])]))))
+    let c = cluster(0, [simple(1, 0, [1u8, 2, 3]), simple(1, 40, [4u8])])
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("in.mkv", whole([picture([move packed])], [move c]))?
+        std.sys.Fs.write("empty.mkv", whole([picture([el(0x6D80, el(0x6240, []))])], [cluster(0, [simple(1, 0, [1u8, 2, 3])])]))?
+        provide { std.sys.Stdio.Null, std.tasks.PoolTasks, mp4.Blocks.No } {
+            assert run(["mp4", "in.mkv", "-o", "out.mp4"]) == 0
+            assert run(["mp4", "empty.mkv", "-o", "empty.mp4"]) == 0
+        }
+        let d = std.sys.Fs.read("out.mp4")?
+        assert d[d.len() - 8..] == [7u8, 8, 1, 2, 3, 7, 8, 4]
+        let e = std.sys.Fs.read("empty.mp4")?
+        assert e[e.len() - 3..] == [1u8, 2, 3]
+    }
+}
+
+
+test "a file that is cut off or changed anywhere is read or refused, without a trap" {
+    let c = cluster(0, [simple(1, 0, [1u8, 2]), block(0xA3, 2, 0, 0x86, [2u8, 0x82, 0xC0, 1, 1, 2, 2, 2, 3])])
+    let d = cluster(40, [el(0xA0, glue([block(0xA1, 1, 0, 0, [1u8]), num(0xFB, 1), num(0x9B, 40)])), simple(2, 60, [1u8])])
+    let data = whole([picture([]), aac([])], [move c, move d])
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, mp4.Blocks.No } {
+        for n in 0..data.len() {
+            let _ = refusal(data[0..n].to_vec())
+            for x in [0u8, 0x7F, 0x80, 0xFF] {
+                let other = data.clone()
+                std.bytes.set_byte(mut other, n, x)
+                std.sys.Fs.write("x.mkv", other)?
+                assert run(["probe", "x.mkv", "--packets"]) < 2
+                assert run(["mp4", "x.mkv", "-o", "x.mp4"]) < 2
+            }
+        }
+    }
+}
+
+
+test "wrong use gives status 2, and the input is never written over" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, mp4.Blocks.No } {
+        std.sys.Fs.write("a.mkv", whole([picture([])], [cluster(0, [simple(1, 0, [1u8])])]))?
+        assert run([]) == 2
+        assert run(["mp4", "a.mkv"]) == 2
+        assert run(["probe", "a.mkv", "-o", "b"]) == 2
+        assert run(["mp4", "a.mkv", "-o", "a.mkv"]) == 1
+        assert run(["mp4", "missing.mkv", "-o", "b.mp4"]) == 1
+    }
+}

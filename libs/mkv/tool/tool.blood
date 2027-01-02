@@ -59,7 +59,7 @@ priv fn command(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tas
     if probe {
         let f = mkv.File.read(fd, .All)?
         for x in mkv.what_is_wrong(f) { std.sys.Stdio.eprintln(x) }
-        mkv.print_probe(mut f, packets)?
+        print_probe(mut f, packets)?
         return
     }
     let .Some(o) = out else { fail Usage {} }

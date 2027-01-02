@@ -2,10 +2,9 @@
 Package {
     name: "mkv"
     // The functions that write or read with threads need .Scheduler.
-    caps: [.Fs, .Stdio, .Env, .Scheduler]
-    test_caps: [.Fs, .Stdio, .Env, .Scheduler]
+    caps: [.Fs, .Scheduler]
     deps: [
-        Dep { name: "mp4", caps: [.Fs, .Stdio, .Env, .Scheduler] }
-        Dep { name: "subs", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "mp4", caps: [.Fs, .Scheduler] }
+        Dep { name: "subs", caps: [.Fs, .Scheduler] }
     ]
 }

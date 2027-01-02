@@ -381,13 +381,13 @@ fn list(path: str, json: bool) needs { std.sys.Fs, std.sys.Stdio } fails { mp4.B
         if json {
             if i > 0 { out.push_byte(',') }
             out.push_str("\n{\"track\":${t.index},\"id\":${t.id},\"codec\":")
-            mkv.put_text(mut out, t.codec)
+            mkv.tool.put_text(mut out, t.codec)
             out.push_str(",\"kind\":\"$kind\",\"language\":")
-            mkv.put_text(mut out, t.language)
+            mkv.tool.put_text(mut out, t.language)
             out.push_str(",\"name\":")
-            mkv.put_text(mut out, t.name)
+            mkv.tool.put_text(mut out, t.name)
             out.push_str(",\"default\":${t.main},\"forced\":${t.forced},\"closed\":")
-            mkv.put_text(mut out, t.closed)
+            mkv.tool.put_text(mut out, t.closed)
             out.push_byte('}')
             continue
         }
@@ -396,7 +396,7 @@ fn list(path: str, json: bool) needs { std.sys.Fs, std.sys.Stdio } fails { mp4.B
         if t.forced { out.push_str("  forced") }
         if t.name != "" {
             out.push_str("  ")
-            mkv.put_text(mut out, t.name)
+            mkv.tool.put_text(mut out, t.name)
         }
         if t.closed != "" { out.push_str("  (${printable(t.closed)})") }
         out.push_byte(10)

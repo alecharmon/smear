@@ -48,7 +48,7 @@ priv fn command(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tas
         let fd = std.sys.Fs.open(args[f], .Read)?
         defer std.sys.Fs.close_quiet(move fd)
         let movie = mp4.Movie.read(fd)?
-        mp4.print_probe(movie, packets)?
+        print_probe(movie, packets)?
         return
     }
     if args[0] != "cut" && args[0] != "audio" && args[0] != "join" && args[0] != "pack" { fail Usage {} }

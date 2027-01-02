@@ -4,7 +4,8 @@ Package {
     entry: "mkv.cli.main"
     deps: [
         Dep { name: "aac", caps: [.Fs, .Stdio, .Env, .Scheduler] }
-        Dep { name: "mkv", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "mkv", caps: [.Fs, .Scheduler] }
+        Dep { name: "mkv.tool", caps: [.Fs, .Stdio, .Scheduler] }
         Dep { name: "mp4", caps: [.Fs, .Stdio, .Env, .Scheduler] }
         Dep { name: "vorbis", caps: [.Fs, .Stdio, .Env, .Scheduler] }
         Dep { name: "mp4.disk", caps: [.Fs, .Stdio, .Env, .Scheduler], allow_ffi: true }

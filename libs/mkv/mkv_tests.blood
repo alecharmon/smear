@@ -203,23 +203,6 @@ test "the list of tracks can stand behind the clusters" {
     provide { std.sys.MemFs } { assert listing(data, 0)? == "0/0/1* 0+400 " }
 }
 
-test "bytes taken off the front come back" {
-    let packed = el(0x6D80, el(0x6240, el(0x5034, glue([num(0x4254, 3), el(0x4255, [7u8, 8])]))))
-    let c = cluster(0, [simple(1, 0, [1u8, 2, 3]), simple(1, 40, [4u8])])
-    provide { std.sys.MemFs } {
-        std.sys.Fs.write("in.mkv", whole([picture([move packed])], [move c]))?
-        std.sys.Fs.write("empty.mkv", whole([picture([el(0x6D80, el(0x6240, []))])], [cluster(0, [simple(1, 0, [1u8, 2, 3])])]))?
-        provide { std.sys.Stdio.Null, std.tasks.PoolTasks, mp4.Blocks.No } {
-            assert tool.run(["mp4", "in.mkv", "-o", "out.mp4"]) == 0
-            assert tool.run(["mp4", "empty.mkv", "-o", "empty.mp4"]) == 0
-        }
-        let d = std.sys.Fs.read("out.mp4")?
-        assert d[d.len() - 8..] == [7u8, 8, 1, 2, 3, 7, 8, 4]
-        let e = std.sys.Fs.read("empty.mp4")?
-        assert e[e.len() - 3..] == [1u8, 2, 3]
-    }
-}
-
 test "other compression and encryption are refused" {
     let zlib = el(0x6D80, el(0x6240, el(0x5034, num(0x4254, 0))))
     let secret = el(0x6D80, el(0x6240, num(0x5033, 1)))
@@ -313,24 +296,6 @@ test "damage between clusters is passed over" {
     }
 }
 
-test "a file that is cut off or changed anywhere is read or refused, without a trap" {
-    let c = cluster(0, [simple(1, 0, [1u8, 2]), block(0xA3, 2, 0, 0x86, [2u8, 0x82, 0xC0, 1, 1, 2, 2, 2, 3])])
-    let d = cluster(40, [el(0xA0, glue([block(0xA1, 1, 0, 0, [1u8]), num(0xFB, 1), num(0x9B, 40)])), simple(2, 60, [1u8])])
-    let data = whole([picture([]), aac([])], [move c, move d])
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, mp4.Blocks.No } {
-        for n in 0..data.len() {
-            let _ = refusal(data[0..n].to_vec())
-            for x in [0u8, 0x7F, 0x80, 0xFF] {
-                let other = data.clone()
-                std.bytes.set_byte(mut other, n, x)
-                std.sys.Fs.write("x.mkv", other)?
-                assert tool.run(["probe", "x.mkv", "--packets"]) < 2
-                assert tool.run(["mp4", "x.mkv", "-o", "x.mp4"]) < 2
-            }
-        }
-    }
-}
-
 test "packet headers say how many samples there are" {
     assert opus_samples(0x78, 0) == 960
     assert opus_samples(0x7B, 2) == 1920
@@ -381,17 +346,6 @@ test "turned and mirrored pictures stay in the corner" {
     put_matrix(mut b, turns(0.0), [true, false], 100, 50)
     assert b.view_of()[0..4] == [255u8, 255, 0, 0]
     assert b.view_of()[24..32] == [0u8, 0, 0, 100, 0, 0, 0, 0]
-}
-
-test "wrong use gives status 2, and the input is never written over" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, mp4.Blocks.No } {
-        std.sys.Fs.write("a.mkv", whole([picture([])], [cluster(0, [simple(1, 0, [1u8])])]))?
-        assert tool.run([]) == 2
-        assert tool.run(["mp4", "a.mkv"]) == 2
-        assert tool.run(["probe", "a.mkv", "-o", "b"]) == 2
-        assert tool.run(["mp4", "a.mkv", "-o", "a.mkv"]) == 1
-        assert tool.run(["mp4", "missing.mkv", "-o", "b.mp4"]) == 1
-    }
 }
 
 /// A track with text and the number 3.

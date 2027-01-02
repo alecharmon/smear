@@ -2,6 +2,6 @@
 // mp4 and mkv need .Scheduler from whoever depends on them.
 Package {
     name: "subs"
-    caps: [.Fs, .Stdio, .Env, .Scheduler]
-    deps: [Dep { name: "mp4", caps: [.Fs, .Stdio, .Env, .Scheduler] }]
+    caps: [.Fs, .Scheduler]
+    deps: [Dep { name: "mp4", caps: [.Fs, .Scheduler] }]
 }

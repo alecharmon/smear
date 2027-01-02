@@ -31,7 +31,7 @@ python3 dropin/tools/cancel.py /tmp/smear
 status=0
 for p in $packages; do
     # The tests of mp4 are written for a build with all checks.
-    mode=--release; [ "$p" = libs/mp4 ] && mode=
+    mode=--release; case "$p" in libs/mp4|libs/mp4/tool) mode= ;; esac
     echo "== $p"
     start=$(date +%s)
     # A package without tests is no fault: blood says so with the status 2.

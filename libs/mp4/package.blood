@@ -2,6 +2,5 @@
 Package {
     name: "mp4"
     // The functions that write or read with threads need .Scheduler.
-    caps: [.Fs, .Stdio, .Env, .Scheduler]
-    test_caps: [.Fs, .Stdio, .Env, .Scheduler]
+    caps: [.Fs, .Scheduler]
 }
